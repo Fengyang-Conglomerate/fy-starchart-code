@@ -1,0 +1,123 @@
+# Reusable composite GitHub Action for fy-starchart
+name: "fy-starchart"
+description: "Generate self-hosted GitHub star history & organization overview SVG charts and optionally commit to a data branch."
+
+inputs:
+  mode:
+    description: "Execution mode: repo (single repository) or org (organization overview board)"
+    required: false
+    default: "repo"
+  target:
+    description: "Target repository (owner/repo, defaults to current repository) or organization name (required in org mode)"
+    required: false
+    default: ""
+  config:
+    description: "Optional path to a fy-starchart.toml configuration file"
+    required: false
+    default: ""
+  secondary:
+    description: "Secondary metric axis provider: none | crates | npm | pypi | custom"
+    required: false
+    default: "none"
+  packages:
+    description: "Comma-separated package names for the secondary axis (supports multi-package aggregation)"
+    required: false
+    default: ""
+  custom-file:
+    description: "Path to a custom time-series file (used when secondary=custom)"
+    required: false
+    default: ""
+  langs:
+    description: "Comma-separated output languages (e.g., en,zh-CN)"
+    required: false
+    default: "en,zh-CN"
+  themes:
+    description: "Comma-separated output themes (e.g., dark,light)"
+    required: false
+    default: "dark,light"
+  header-style:
+    description: "Header style: badges or legend"
+    required: false
+    default: "badges"
+  output-dir:
+    description: "Output directory for generated SVG files"
+    required: false
+    default: "charts"
+  history-path:
+    description: "Path to the history snapshot JSON file"
+    required: false
+    default: "data/history.json"
+  file-prefix:
+    description: "Output SVG filename prefix (defaults to star-chart or org-overview depending on mode)"
+    required: false
+    default: ""
+  token:
+    description: "GitHub API token (defaults to github.token for repo mode; for org region stats, a PAT with read access to the org is recommended)"
+    required: false
+    default: "${{ github.token }}"
+  user-agent:
+    description: "Optional custom HTTP User-Agent (including contact info is recommended when querying crates.io)"
+    required: false
+    default: ""
+  rust-toolchain:
+    description: "Rust toolchain version used to compile fy-starchart"
+    required: false
+    default: "stable"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ inputs.rust-toolchain }}
+
+    - name: Build fy-starchart binary
+      shell: bash
+      run: cargo build --release --locked --manifest-path "${{ github.action_path }}/Cargo.toml"
+
+    - name: Run fy-starchart
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        FY_MODE: ${{ inputs.mode }}
+        FY_TARGET: ${{ inputs.target }}
+        FY_CONFIG: ${{ inputs.config }}
+        FY_SECONDARY: ${{ inputs.secondary }}
+        FY_PACKAGES: ${{ inputs.packages }}
+        FY_CUSTOM_FILE: ${{ inputs.custom-file }}
+        FY_LANGS: ${{ inputs.langs }}
+        FY_THEMES: ${{ inputs.themes }}
+        FY_HEADER_STYLE: ${{ inputs.header-style }}
+        FY_OUTPUT_DIR: ${{ inputs.output-dir }}
+        FY_HISTORY_PATH: ${{ inputs.history-path }}
+        FY_FILE_PREFIX: ${{ inputs.file-prefix }}
+        FY_USER_AGENT: ${{ inputs.user-agent }}
+      run: |
+        BIN="${{ github.action_path }}/target/release/fy-starchart"
+        ARGS=()
+        if [[ -n "$FY_CONFIG" ]]; then
+          ARGS+=(--config "$FY_CONFIG")
+        fi
+        ARGS+=(--output-dir "$FY_OUTPUT_DIR" --langs "$FY_LANGS" --themes "$FY_THEMES" --header-style "$FY_HEADER_STYLE")
+        if [[ -n "$FY_FILE_PREFIX" ]]; then
+          ARGS+=(--file-prefix "$FY_FILE_PREFIX")
+        fi
+        if [[ -n "$FY_USER_AGENT" ]]; then
+          ARGS+=(--user-agent "$FY_USER_AGENT")
+        fi
+
+        if [[ "$FY_MODE" == "org" ]]; then
+          TARGET_ORG="${FY_TARGET:-${GITHUB_REPOSITORY_OWNER}}"
+          "$BIN" org --org "$TARGET_ORG" --history "$FY_HISTORY_PATH" "${ARGS[@]}"
+        else
+          TARGET_REPO="${FY_TARGET:-${GITHUB_REPOSITORY}}"
+          REPO_ARGS=(--repo "$TARGET_REPO" --history "$FY_HISTORY_PATH" --secondary "$FY_SECONDARY")
+          if [[ -n "$FY_PACKAGES" ]]; then
+            REPO_ARGS+=(--packages "$FY_PACKAGES")
+          fi
+          if [[ -n "$FY_CUSTOM_FILE" ]]; then
+            REPO_ARGS+=(--custom-file "$FY_CUSTOM_FILE")
+          fi
+          "$BIN" repo "${REPO_ARGS[@]}" "${ARGS[@]}"
+        fi

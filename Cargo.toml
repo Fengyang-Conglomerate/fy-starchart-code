@@ -1,0 +1,38 @@
+[package]
+name = "fy-starchart"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Fengyang-Conglomerate/fy-starchart-code"
+description = "100% self-hosted, zero-external-service GitHub repository and organization star history SVG chart generator"
+keywords = ["github", "star-history", "svg", "chart", "cli"]
+categories = ["command-line-utilities", "visualization", "development-tools"]
+readme = "README.md"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.0"
+ureq = "3.6"
+
+[lints.rust]
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+mod_module_files = "deny"
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+# Plot coordinates and pixel width measurement involve many small-range int/float conversions; allow explicit casts for clarity
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+multiple_crate_versions = "allow"
