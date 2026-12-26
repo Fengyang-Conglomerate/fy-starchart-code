@@ -18,6 +18,17 @@ pub enum HeaderStyle {
     Legend,
 }
 
+/// Data source for repository release events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseSource {
+    /// Read published GitHub Releases only (`/releases`, default).
+    #[default]
+    Releases,
+    /// Explicitly read `SemVer` Git Tags (`/tags`) and resolve commit dates.
+    Tags,
+}
+
 /// Chart color theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -110,6 +121,9 @@ pub struct FileConfig {
     pub no_animate: bool,
     /// Maximum number of release pills in the top release track (default: `6`).
     pub max_release_tags: Option<usize>,
+    /// Data source for release events (default: `releases`; optional opt-in: `tags`).
+    #[serde(default)]
+    pub release_source: ReleaseSource,
     /// Secondary axis configuration.
     #[serde(default)]
     pub secondary: SecondaryConfig,

@@ -4,6 +4,18 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 All notable changes to `fy-starchart` will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-26
+
+### Fixed
+
+- **Dual-Axis Endpoint Alignment & Monotone Cubic Smoothing**: Align both primary star and optional secondary cumulative series to the unified `[min_date, max_date]` calendar range (prepending `(min_date, 0)` on the primary series when stars start later, and extending both trailing tails flat to `max_date`); upgrade secondary-axis smoothing to non-uniform Fritsch-Carlson `monotoneX` cubic Hermite interpolation to prevent horizontal backtracking loops across uneven intervals and eliminate overshoot on flat tails.
+- **Boundary Release Tag Preservation**: Prevent top-track release pills falling on `min_date` or `max_date` from being silently dropped by clamping pill boxes inside the plot bounds while keeping exact calendar dashed locator lines (`anchor_x`); always preserve full `vX.Y.Z` labels for non-zero patch versions shown in the top track.
+
+### Added
+
+- **Opt-In `--release-source` (`releases` / `tags`)**: Keep published GitHub Releases (`releases`) as the strict default while adding explicit `--release-source tags` support (plus `release_source` in `fy-starchart.toml` and `release-source` in `action.yml`) to resolve `SemVer` Git Tags and their commit dates when needed.
+- **Dogfooding & CI Polish**: Added `cargo-llvm-cov` with Codecov OIDC reporting, automated tag-triggered bilingual GitHub Release and `star-history` refresh workflows, dogfooded `fy-starchart`'s own Star History chart, and standardized the four-group README badge order with centered full-width SVG rendering.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

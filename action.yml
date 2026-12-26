@@ -39,6 +39,10 @@ inputs:
     description: "Header style: badges or legend"
     required: false
     default: "badges"
+  release-source:
+    description: "Release event source: releases (default, published GitHub Releases only) or tags (opt-in SemVer Git Tags)"
+    required: false
+    default: "releases"
   output-dir:
     description: "Output directory for generated SVG files"
     required: false
@@ -89,6 +93,7 @@ runs:
         FY_LANGS: ${{ inputs.langs }}
         FY_THEMES: ${{ inputs.themes }}
         FY_HEADER_STYLE: ${{ inputs.header-style }}
+        FY_RELEASE_SOURCE: ${{ inputs.release-source }}
         FY_OUTPUT_DIR: ${{ inputs.output-dir }}
         FY_HISTORY_PATH: ${{ inputs.history-path }}
         FY_FILE_PREFIX: ${{ inputs.file-prefix }}
@@ -112,7 +117,7 @@ runs:
           "$BIN" org --org "$TARGET_ORG" --history "$FY_HISTORY_PATH" "${ARGS[@]}"
         else
           TARGET_REPO="${FY_TARGET:-${GITHUB_REPOSITORY}}"
-          REPO_ARGS=(--repo "$TARGET_REPO" --history "$FY_HISTORY_PATH" --secondary "$FY_SECONDARY")
+          REPO_ARGS=(--repo "$TARGET_REPO" --history "$FY_HISTORY_PATH" --secondary "$FY_SECONDARY" --release-source "$FY_RELEASE_SOURCE")
           if [[ -n "$FY_PACKAGES" ]]; then
             REPO_ARGS+=(--packages "$FY_PACKAGES")
           fi

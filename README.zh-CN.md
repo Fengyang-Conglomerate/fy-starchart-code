@@ -2,11 +2,13 @@
 
 [English](README.md) | 简体中文
 
-[![CI](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/fy-starchart.svg)](https://crates.io/crates/fy-starchart)
-[![Downloads](https://img.shields.io/crates/d/fy-starchart.svg)](https://crates.io/crates/fy-starchart)
 [![docs.rs](https://img.shields.io/docsrs/fy-starchart)](https://docs.rs/fy-starchart)
+[![Downloads](https://img.shields.io/crates/d/fy-starchart.svg)](https://crates.io/crates/fy-starchart)
+[![CI](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/Fengyang-Conglomerate/fy-starchart-code/graph/badge.svg)](https://codecov.io/gh/Fengyang-Conglomerate/fy-starchart-code)
 [![MSRV](https://img.shields.io/badge/MSRV-1.88%2B%20(Edition%202024)-orange?logo=rust)](https://blog.rust-lang.org/)
+[![Mode](https://img.shields.io/badge/mode-CLI%20%26%20GitHub%20Action-blueviolet)](#快速上手)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#许可证)
 [![GitHub Stars](https://img.shields.io/github/stars/Fengyang-Conglomerate/fy-starchart-code?style=flat&logo=github)](https://github.com/Fengyang-Conglomerate/fy-starchart-code)
 
@@ -52,6 +54,13 @@ GITHUB_TOKEN=... fy-starchart repo \
   --packages fy-refine,fy-refine-core,fy-refine-macro \
   --history data/history.json \
   --output-dir charts
+
+# 若仓库仅打了 Git Tag 而未建 GitHub Release，可显式开启 tags 回退模式
+GITHUB_TOKEN=... fy-starchart repo \
+  --repo <owner>/<repo> \
+  --release-source tags \
+  --history data/history.json \
+  --output-dir charts
 ```
 
 ### 3. 组织主页双联看板
@@ -75,15 +84,29 @@ fy-starchart render --input data/history.json --config fy-starchart.toml
 
 ## GitHub README 挂载方式
 
-在 `README.md`（英文）或 `README.zh-CN.md`（中文）中使用 GitHub 原生 `<picture>` 标签自动匹配用户手动选择的明暗主题：
+在 `README.md`（英文）或 `README.zh-CN.md`（中文）中使用 GitHub 原生 `<picture>` 标签自动匹配用户手动选择的明暗主题，并居中铺满容器宽度：
 
 ```html
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
-  <img alt="Star History" src="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
+    <img alt="Star History" width="100%" src="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
+  </picture>
+</p>
 ```
+
+---
+
+## Star 与下载趋势
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Fengyang-Conglomerate/fy-starchart-code/star-history/charts/star-chart.zh-CN.dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Fengyang-Conglomerate/fy-starchart-code/star-history/charts/star-chart.zh-CN.light.svg" />
+    <img alt="fy-starchart Star 与 crates.io 下载趋势" width="100%" src="https://raw.githubusercontent.com/Fengyang-Conglomerate/fy-starchart-code/star-history/charts/star-chart.zh-CN.light.svg" />
+  </picture>
+</p>
 
 ---
 

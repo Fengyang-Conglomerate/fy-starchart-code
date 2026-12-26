@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::config::{ColorOverrides, FileConfig, HeaderStyle, Lang, Theme};
+use crate::config::{ColorOverrides, FileConfig, HeaderStyle, Lang, ReleaseSource, Theme};
 use crate::date::NaiveDate;
 use crate::error::{Error, Result};
 use crate::fetch::HttpClient;
 use crate::fetch::crates_io::fetch_crates_downloads;
 use crate::fetch::custom::load_custom_series;
-use crate::fetch::github::{fetch_org_history, fetch_repo_history};
+use crate::fetch::github::{fetch_org_history, fetch_repo_history_with_source};
 use crate::fetch::npm::fetch_npm_downloads;
 use crate::fetch::pypi::fetch_pypi_downloads;
 use crate::model::{
@@ -62,6 +62,24 @@ impl From<HeaderStyleArg> for HeaderStyle {
         match v {
             HeaderStyleArg::Badges => Self::Badges,
             HeaderStyleArg::Legend => Self::Legend,
+        }
+    }
+}
+
+/// CLI value enum for repository release event source.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReleaseSourceArg {
+    /// Use published GitHub Releases only (default).
+    Releases,
+    /// Explicitly resolve `SemVer` Git Tags and their commit dates.
+    Tags,
+}
+
+impl From<ReleaseSourceArg> for ReleaseSource {
+    fn from(v: ReleaseSourceArg) -> Self {
+        match v {
+            ReleaseSourceArg::Releases => Self::Releases,
+            ReleaseSourceArg::Tags => Self::Tags,
         }
     }
 }
@@ -183,6 +201,9 @@ pub struct RepoArgs {
     /// Incremental history JSON snapshot path (default: `data/history.json`).
     #[arg(long)]
     pub history: Option<PathBuf>,
+    /// Release event source (`releases` default, or opt-in `tags`).
+    #[arg(long)]
+    pub release_source: Option<ReleaseSourceArg>,
     /// Secondary axis provider (`none`, `crates`, `npm`, `pypi`, `custom`).
     #[arg(long)]
     pub secondary: Option<SecondaryKindArg>,
@@ -461,7 +482,11 @@ fn run_repo(args: &RepoArgs) -> Result<()> {
         None
     };
 
-    let mut fetched = fetch_repo_history(&client, &repo, args.token.as_deref())?;
+    let release_source = args
+        .release_source
+        .map_or(cfg.release_source, ReleaseSource::from);
+    let mut fetched =
+        fetch_repo_history_with_source(&client, &repo, args.token.as_deref(), release_source)?;
     fetched.secondary =
         fetch_optional_secondary(&client, &cfg, args, &fetched, existing_repo.as_ref())?;
 
@@ -650,6 +675,7 @@ themes = ["dark", "light"]
 langs = ["en", "zh-CN"]
 header_style = "badges"
 max_release_tags = 6
+release_source = "releases"
 
 [secondary]
 kind = "crates"
