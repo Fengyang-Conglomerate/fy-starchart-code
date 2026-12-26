@@ -80,6 +80,64 @@ fy-starchart init --output fy-starchart.toml
 fy-starchart render --input data/history.json --config fy-starchart.toml
 ```
 
+### 5. GitHub Actions（Composite Action）自动托管
+
+在仓库新增 `.github/workflows/star-history.yml`，即可每日自动拉取并推送静态 SVG 至独立 `star-history` 分支（Action 内置基于源码哈希的单二进制缓存，二次运行仅需数秒）：
+
+```yaml
+name: Star History
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: star-history
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout or initialize star-history branch
+        shell: bash
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history >/dev/null 2>&1; then
+            git clone --depth 1 --branch star-history "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history-work
+          else
+            mkdir -p star-history-work
+            git -C star-history-work init -b star-history
+            git -C star-history-work remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          fi
+
+      - name: Generate star history charts
+        uses: Fengyang-Conglomerate/fy-starchart-code@v0.1.2
+        with:
+          mode: repo
+          secondary: crates
+          packages: my-crate
+          history-path: star-history-work/data/history.json
+          output-dir: star-history-work/charts
+          token: ${{ github.token }}
+
+      - name: Commit and push to star-history branch
+        shell: bash
+        run: |
+          cd star-history-work
+          git add data/history.json charts/
+          git diff --cached --quiet || (git commit -m "chore(star-history): update charts" && git push origin HEAD:star-history)
+```
+
+> 也可在仓库提交声明式 `fy-starchart.toml`，在 `with:` 中仅传 `config: fy-starchart.toml`（显式传入的其他输入项将按需覆盖配置文件对应字段）；组织主页双联看板仅需将 `mode` 设为 `org` 并传入具备本组织公开信息只读权限的 PAT 即可。
+
 ---
 
 ## GitHub README 挂载方式

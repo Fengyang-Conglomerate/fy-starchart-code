@@ -4,6 +4,20 @@
 
 本文件记录 `fy-starchart` 各版本的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.1.2] - 2026-12-26
+
+### 修复
+
+- **静态 SVG 渲染器终态完整可见**：移除 `src/render/css.rs` 基础类上的静态 `opacity:0`、`transform:scaleX(0)` 与静态 `stroke-dashoffset`，改为在 `@keyframes` 与 `animation: ... both` 内控制起止状态；浏览器保持原有流畅入场动效，ImageMagick / librsvg / PDF 导出与非动效客户端天然呈现 100% 完整终态图层。
+- **修复 `action.yml` 默认值覆盖 `fy-starchart.toml`**：将 `action.yml` 中可由配置文件提供的输入默认值改为空串，仅在显式传入时追加 CLI 参数，恢复 `CLI > fy-starchart.toml > 默认值` 的配置优先级，并修复 `org` 模式快照默认路径被覆盖的问题。
+- **修复补建历史 GitHub Release 的时间错位**：`fetch_releases` 同时解析 `published_at` 与 `created_at` 并取较早日期，正常即时发版保持当日不变，补建历史 Release 自动还原原始标签/提交日期，消除历史版本堆叠挤压。
+- **首日单日图 Release 药丸右对齐**：当 `min_date == max_date`（仓库创建首日）时将 Release 对齐至右端数据点同侧，避免孤悬左端。
+
+### 改进
+
+- **Composite Action 二进制缓存与并发保护**：`action.yml` 修正描述文案并基于 `Cargo.toml`/`Cargo.lock`/`src/` 哈希经 `actions/cache@v6` 缓存编译后的单二进制，命中时跳过工具链安装与编译；`release.yml` 与 `star-history.yml` 统一共用 `star-history` 并发组（`cancel-in-progress: false`）防止推送竞争。
+- **文档与打包元数据完善**：README 补充开箱即用的 GitHub Actions 接入模板；`Cargo.toml` 补充 `documentation` 与 `exclude`，精简 `.crate` 归档体积；扩展配置优先级、日期解析、静态 CSS 与 CLI 端到端测试。
+
 ## [0.1.1] - 2026-12-26
 
 ### 修复

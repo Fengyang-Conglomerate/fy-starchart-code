@@ -140,7 +140,12 @@ pub fn select_releases(
     let mut prev_stable: Option<SemVer> = None;
 
     for (idx, rel) in sorted.iter().enumerate() {
-        let ratio = ((rel.date.days_since(min_date) as f64) / total_days).clamp(0.0, 1.0);
+        // Align single-day repos (min_date == max_date) to the right edge alongside the endpoint dot
+        let ratio = if max_date == min_date {
+            1.0
+        } else {
+            ((rel.date.days_since(min_date) as f64) / total_days).clamp(0.0, 1.0)
+        };
         let x = x0 + ratio * plot_w;
         all_ticks.push(x);
 

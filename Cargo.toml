@@ -1,14 +1,16 @@
 [package]
 name = "fy-starchart"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Fengyang-Conglomerate/fy-starchart-code"
+documentation = "https://docs.rs/fy-starchart"
 description = "100% self-hosted, zero-external-service GitHub repository and organization star history SVG chart generator"
 keywords = ["github", "star-history", "svg", "chart", "cli"]
 categories = ["command-line-utilities", "visualization", "development-tools"]
 readme = "README.md"
+exclude = [".github/", ".gitignore", "action.yml", "*.zh-CN.md"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "env"] }

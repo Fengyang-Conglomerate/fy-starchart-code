@@ -34,6 +34,21 @@ fn repo_svg_respects_spec_dimensions_palette_i18n_and_purity() {
         }
     }
 
+    // Animation stylesheet must not place static opacity:0 / scaleX(0) / stroke-dashoffset on base classes so static renderers display the full final chart
+    for animated_svg in [
+        render_repo(&dual, Theme::Dark, Lang::En, &opts),
+        render_org(&sample_org_history(), Theme::Light, Lang::ZhCn, &opts),
+    ] {
+        assert!(animated_svg.contains(" both}"));
+        assert!(!animated_svg.contains(".fy-fade{opacity:0"));
+        assert!(!animated_svg.contains(".fy-pop{opacity:0"));
+        assert!(!animated_svg.contains(".fy-map{opacity:0"));
+        assert!(!animated_svg.contains(
+            ".fy-bar{transform-box:fill-box;transform-origin:left center;transform:scaleX(0)"
+        ));
+        assert!(!animated_svg.contains(".fy-draw{stroke-dasharray:"));
+    }
+
     let dark_en = render_repo(&dual, Theme::Dark, Lang::En, &opts);
     assert!(dark_en.contains("#0d1117"));
     assert!(dark_en.contains("#f59e0b"));
