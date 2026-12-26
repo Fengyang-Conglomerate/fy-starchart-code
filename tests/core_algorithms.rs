@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 
 use fy_starchart::cli::{sample_org_history, sample_repo_history};
-use fy_starchart::config::{ColorOverrides, FileConfig, is_valid_hex_color};
+use fy_starchart::config::{ColorOverrides, FileConfig, ReleaseSource, is_valid_hex_color};
 use fy_starchart::date::NaiveDate;
 use fy_starchart::fetch::crates_io::reconstruct_cumulative_from_total;
 use fy_starchart::fetch::custom::load_custom_series;
-use fy_starchart::fetch::github::{aggregate_cumulative_series, expand_weekly_history};
+use fy_starchart::fetch::github::{
+    aggregate_cumulative_series, expand_weekly_history, filter_semver_tags,
+};
 use fy_starchart::geo::aggregate_locations;
 use fy_starchart::geo::dict::resolve_iso2;
 use fy_starchart::geo::world_map::{HeatTier, MapRegion, compute_region_heat};
@@ -180,6 +182,69 @@ fn semver_funnel_and_80_release_nms_zero_overlap() {
         },
     );
     assert_eq!(small_sel.chosen.len(), 3);
+    assert_eq!(small_sel.chosen[0].label, "v0.1");
+    assert_eq!(small_sel.chosen[1].label, "v0.1.1");
+    assert_eq!(small_sel.chosen[2].label, "v0.1.2");
+}
+
+#[test]
+fn boundary_releases_are_clamped_inside_plot_bounds() {
+    let sample = sample_repo_history(true);
+    let min_d = sample.stars.first().unwrap().date;
+    let max_d = sample.stars.last().unwrap().date;
+    // Boundary releases landing exactly on min_date or max_date must be preserved and clamped inside the plot
+    let edge_rels = vec![
+        ReleaseEvent {
+            tag: "v0.1.0".into(),
+            date: min_d,
+            prerelease: false,
+        },
+        ReleaseEvent {
+            tag: "v0.2.1".into(),
+            date: max_d,
+            prerelease: false,
+        },
+    ];
+    let edge_sel = select_releases(
+        &edge_rels,
+        &sample.stars,
+        ReleaseLayoutParams {
+            min_date: min_d,
+            max_date: max_d,
+            x0: 64.0,
+            plot_w: 604.0,
+            max_tags: 6,
+            min_dx: 76.0,
+        },
+    );
+    assert_eq!(edge_sel.chosen.len(), 2);
+    assert_eq!(edge_sel.chosen[0].label, "v0.1");
+    assert_eq!(edge_sel.chosen[1].label, "v0.2.1");
+    assert!((edge_sel.chosen[0].anchor_x - 64.0).abs() < 1e-6);
+    assert!((edge_sel.chosen[1].anchor_x - 668.0).abs() < 1e-6);
+    assert!(edge_sel.chosen[0].x - edge_sel.chosen[0].width / 2.0 >= 64.0 - 1e-6);
+    assert!(edge_sel.chosen[1].x + edge_sel.chosen[1].width / 2.0 <= 668.0 + 1e-6);
+}
+
+#[test]
+fn release_source_tag_filtering_and_config_deserialization() {
+    let raw = vec![
+        ("latest".into(), "aaa".into()),
+        ("v0.2.1".into(), "bbb".into()),
+        ("v0.2.0-rc.1".into(), "ccc".into()),
+        ("backup-2026".into(), "ddd".into()),
+        ("v0.1.0".into(), "eee".into()),
+    ];
+    let filtered = filter_semver_tags(&raw, 2);
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered[0], ("v0.2.1".into(), "bbb".into(), false));
+    assert_eq!(filtered[1], ("v0.2.0-rc.1".into(), "ccc".into(), true));
+
+    let cfg_default: FileConfig = toml::from_str("").expect("default toml");
+    assert_eq!(cfg_default.release_source, ReleaseSource::Releases);
+
+    let cfg_tags: FileConfig = toml::from_str(r#"release_source = "tags""#).expect("tags toml");
+    assert_eq!(cfg_tags.release_source, ReleaseSource::Tags);
 }
 
 #[test]

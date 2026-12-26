@@ -2,11 +2,13 @@
 
 English | [简体中文](README.zh-CN.md)
 
-[![CI](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml/badge.svg)](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/fy-starchart.svg)](https://crates.io/crates/fy-starchart)
-[![Downloads](https://img.shields.io/crates/d/fy-starchart.svg)](https://crates.io/crates/fy-starchart)
 [![docs.rs](https://img.shields.io/docsrs/fy-starchart)](https://docs.rs/fy-starchart)
+[![Downloads](https://img.shields.io/crates/d/fy-starchart.svg)](https://crates.io/crates/fy-starchart)
+[![CI](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fengyang-Conglomerate/fy-starchart-code/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/Fengyang-Conglomerate/fy-starchart-code/graph/badge.svg)](https://codecov.io/gh/Fengyang-Conglomerate/fy-starchart-code)
 [![MSRV](https://img.shields.io/badge/MSRV-1.88%2B%20(Edition%202024)-orange?logo=rust)](https://blog.rust-lang.org/)
+[![Mode](https://img.shields.io/badge/mode-CLI%20%26%20GitHub%20Action-blueviolet)](#quick-start)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![GitHub Stars](https://img.shields.io/github/stars/Fengyang-Conglomerate/fy-starchart-code?style=flat&logo=github)](https://github.com/Fengyang-Conglomerate/fy-starchart-code)
 
@@ -52,6 +54,13 @@ GITHUB_TOKEN=... fy-starchart repo \
   --packages fy-refine,fy-refine-core,fy-refine-macro \
   --history data/history.json \
   --output-dir charts
+
+# Opt-in Git Tags fallback for repositories without GitHub Releases
+GITHUB_TOKEN=... fy-starchart repo \
+  --repo <owner>/<repo> \
+  --release-source tags \
+  --history data/history.json \
+  --output-dir charts
 ```
 
 ### 3. Organization Dual-Panel Board
@@ -75,15 +84,29 @@ fy-starchart render --input data/history.json --config fy-starchart.toml
 
 ## Embedding in GitHub README
 
-Use GitHub's native `<picture>` element in `README.md` (English) or `README.zh-CN.md` (Chinese) to automatically match the viewer's dark or light theme:
+Use GitHub's native `<picture>` element in `README.md` (English) or `README.zh-CN.md` (Chinese) to automatically match the viewer's dark or light theme, centered and responsive to the full container width:
 
 ```html
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
-  <img alt="Star History" src="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
+    <img alt="Star History" width="100%" src="https://raw.githubusercontent.com/<owner>/<repo>/star-history/charts/star-chart.en.light.svg" />
+  </picture>
+</p>
 ```
+
+---
+
+## Star History & Download Trends
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Fengyang-Conglomerate/fy-starchart-code/star-history/charts/star-chart.en.dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Fengyang-Conglomerate/fy-starchart-code/star-history/charts/star-chart.en.light.svg" />
+    <img alt="fy-starchart Star History & crates.io Downloads" width="100%" src="https://raw.githubusercontent.com/Fengyang-Conglomerate/fy-starchart-code/star-history/charts/star-chart.en.light.svg" />
+  </picture>
+</p>
 
 ---
 

@@ -3,7 +3,10 @@
 use fy_starchart::cli::{sample_org_history, sample_repo_history};
 use fy_starchart::config::{HeaderStyle, Lang, Theme};
 use fy_starchart::date::NaiveDate;
-use fy_starchart::model::{DailyPoint, HistorySnapshot, OrgHistory, RepoHistory};
+use fy_starchart::model::{
+    DailyPoint, HistorySnapshot, OrgHistory, ReleaseEvent, RepoHistory, SecondaryKind,
+    SecondarySeries,
+};
 use fy_starchart::render::{RenderOptions, render_org, render_repo, render_snapshot_batch};
 
 #[test]
@@ -173,4 +176,65 @@ fn batch_render_and_snapshot_roundtrip_work() {
     assert!(dir.join("charts/star-chart.zh-CN.light.svg").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dual_axis_aligns_skewed_start_and_end_dates_and_renders_boundary_releases() {
+    let d_start = NaiveDate::from_ymd(2026, 11, 23).unwrap();
+    let d_star = NaiveDate::from_ymd(2026, 11, 30).unwrap();
+    let d_dl_end = NaiveDate::from_ymd(2026, 12, 22).unwrap();
+    let d_today = NaiveDate::from_ymd(2026, 12, 26).unwrap();
+
+    let skewed = RepoHistory {
+        repo: "Fengyang-Conglomerate/fy-refine-code".into(),
+        updated_at: d_today,
+        stars: vec![
+            DailyPoint {
+                date: d_star,
+                value: 1,
+            },
+            DailyPoint {
+                date: d_today,
+                value: 1,
+            },
+        ],
+        releases: vec![
+            ReleaseEvent {
+                tag: "v0.1.0".into(),
+                date: d_start,
+                prerelease: false,
+            },
+            ReleaseEvent {
+                tag: "v0.2.0".into(),
+                date: d_today,
+                prerelease: false,
+            },
+        ],
+        secondary: Some(SecondarySeries {
+            kind: SecondaryKind::Crates,
+            label_en: None,
+            label_zh: None,
+            points: vec![
+                DailyPoint {
+                    date: d_start,
+                    value: 38,
+                },
+                DailyPoint {
+                    date: d_dl_end,
+                    value: 50,
+                },
+            ],
+        }),
+    };
+
+    let svg = render_repo(&skewed, Theme::Light, Lang::En, &RenderOptions::default());
+    // Primary stars start at x=64.0 (2026-11-23) with 0 and extend to x=668.0
+    assert!(svg.contains("M 64.0 256.0 H "));
+    assert!(svg.contains("H 668.0 V "));
+    // Secondary crates.io series extends smoothly to the right edge x=668.0 with aligned endpoint dot
+    assert!(svg.contains(r#"<circle cx="668.0" cy=""#));
+    // Both boundary release pills render cleanly without being dropped
+    assert!(svg.contains(">v0.1<"));
+    assert!(svg.contains(">v0.2<"));
+    assert!(svg.contains(">releases<"));
 }

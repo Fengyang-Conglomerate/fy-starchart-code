@@ -128,25 +128,35 @@ pub fn render_repo_svg(
     let plot_w = if has_second { 604.0 } else { 644.0 };
     let canvas_h = y0 + PLOT_H + BOTTOM_PAD;
 
-    // Compute the unified calendar date domain for the entire chart
+    // Compute the unified calendar date domain and align both cumulative series to [min_date, max_date]
     let (min_date, max_date) = compute_date_bounds(&stars, secondary.map(|s| s.points.as_slice()));
+    let aligned_stars = align_series_to_bounds(&stars, min_date, max_date, true);
+    let aligned_sec =
+        secondary.map(|s| align_series_to_bounds(&s.points, min_date, max_date, false));
     let star_axis = LinearAxis::nice(star_max, 4);
     let sec_axis = LinearAxis::nice(sec_max, 4);
 
-    // Map the star series to canvas pixel points (a single point spans start to end horizontally for clarity)
+    // Map the star and optional secondary series to canvas pixel points (a single point spans start to end horizontally for clarity)
     let star_pts = map_series_to_points(
-        &stars, min_date, max_date, PLOT_X0, plot_w, y0, PLOT_H, &star_axis,
+        &aligned_stars,
+        min_date,
+        max_date,
+        PLOT_X0,
+        plot_w,
+        y0,
+        PLOT_H,
+        &star_axis,
     );
-    let sec_pts = secondary.map(|s| {
+    let sec_pts = aligned_sec.as_deref().map(|pts| {
         map_series_to_points(
-            &s.points, min_date, max_date, PLOT_X0, plot_w, y0, PLOT_H, &sec_axis,
+            pts, min_date, max_date, PLOT_X0, plot_w, y0, PLOT_H, &sec_axis,
         )
     });
 
     // Curate release tags and run four-way milestone collision avoidance
     let rel_sel = select_releases(
         &history.releases,
-        &stars,
+        &aligned_stars,
         ReleaseLayoutParams {
             min_date,
             max_date,
@@ -427,9 +437,9 @@ pub fn render_repo_svg(
         let _ = write!(
             svg,
             r#"<g{pop_cls}{pop_style}><line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{}" stroke-width="1" stroke-dasharray="2 3" opacity="0.38"/><rect x="{:.1}" y="{:.1}" width="{:.1}" height="19" rx="5" fill="{}" stroke="{}" stroke-width="0.9"/><text x="{:.1}" y="{:.1}" text-anchor="middle" fill="{}" font-size="12">{}</text></g>"#,
-            rel.x,
+            rel.anchor_x,
             y0 - 6.0,
-            rel.x,
+            rel.anchor_x,
             y0 + PLOT_H,
             pal.sec_primary,
             rel.x - rel.width / 2.0,
@@ -627,6 +637,39 @@ pub(crate) fn compute_date_bounds(
 }
 
 /// Maps daily data points onto canvas pixel coordinates `(x, y, value)` proportional to calendar time.
+/// Aligns a cumulative time series to the unified chart calendar range `[min_date, max_date]`:
+/// - Left edge: prepends `(min_date, 0)` when the first point starts after `min_date` and zero-padding
+///   applies (always true for primary stars, and for secondary series when the initial value is `0`);
+/// - Right edge: extends the latest cumulative value flat to `max_date` so both curves terminate flush
+///   at the right plot boundary.
+pub(crate) fn align_series_to_bounds(
+    series: &[DailyPoint],
+    min_date: NaiveDate,
+    max_date: NaiveDate,
+    pad_left_zero: bool,
+) -> Vec<DailyPoint> {
+    if series.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(series.len() + 2);
+    if series[0].date > min_date && (pad_left_zero || series[0].value == 0) {
+        out.push(DailyPoint {
+            date: min_date,
+            value: 0,
+        });
+    }
+    out.extend_from_slice(series);
+    if let Some(&last) = out.last()
+        && last.date < max_date
+    {
+        out.push(DailyPoint {
+            date: max_date,
+            value: last.value,
+        });
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn map_series_to_points(
     series: &[DailyPoint],
@@ -681,23 +724,55 @@ pub(crate) fn build_step_path(pts: &[(f64, f64, u64)]) -> (String, f64) {
     (d, total_len)
 }
 
-/// Builds a Catmull-Rom cubic Bezier smooth path with Y control points clamped inside the plot bounds.
+/// Builds a non-uniform monotone cubic Hermite Bezier path (Fritsch-Carlson `monotoneX`):
+/// prevents horizontal backtracking loops across uneven sampling intervals and avoids overshoot
+/// on monotonic cumulative series and flat trailing tails.
 #[must_use]
 fn build_smooth_path(pts: &[(f64, f64, u64)], y_min: f64, y_max: f64) -> String {
     if pts.is_empty() {
         return String::new();
     }
-    let mut d = format!("M {:.1} {:.1}", pts[0].0, pts[0].1);
     let n = pts.len();
-    for i in 0..n.saturating_sub(1) {
-        let p0 = pts[i.saturating_sub(1)];
+    let mut d = format!("M {:.1} {:.1}", pts[0].0, pts[0].1);
+    if n == 1 {
+        return d;
+    }
+
+    let mut dx = vec![0.0_f64; n - 1];
+    let mut sec = vec![0.0_f64; n - 1];
+    for i in 0..(n - 1) {
+        let span = pts[i + 1].0 - pts[i].0;
+        dx[i] = span;
+        sec[i] = if span.abs() > 1e-6 {
+            (pts[i + 1].1 - pts[i].1) / span
+        } else {
+            0.0
+        };
+    }
+
+    let mut tangents = vec![0.0_f64; n];
+    tangents[0] = sec[0];
+    tangents[n - 1] = sec[n - 2];
+    for i in 1..(n - 1) {
+        let s_prev = sec[i - 1];
+        let s_next = sec[i];
+        if s_prev * s_next <= 0.0 {
+            tangents[i] = 0.0;
+        } else {
+            let w1 = 2.0 * dx[i] + dx[i - 1];
+            let w2 = dx[i] + 2.0 * dx[i - 1];
+            tangents[i] = (w1 + w2) / (w1 / s_prev + w2 / s_next);
+        }
+    }
+
+    for i in 0..(n - 1) {
         let p1 = pts[i];
         let p2 = pts[i + 1];
-        let p3 = pts[(i + 2).min(n - 1)];
-        let c1x = p1.0 + (p2.0 - p0.0) / 6.0;
-        let c1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(y_min, y_max);
-        let c2x = p2.0 - (p3.0 - p1.0) / 6.0;
-        let c2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(y_min, y_max);
+        let step = dx[i] / 3.0;
+        let c1x = p1.0 + step;
+        let c1y = (p1.1 + tangents[i] * step).clamp(y_min, y_max);
+        let c2x = p2.0 - step;
+        let c2y = (p2.1 - tangents[i + 1] * step).clamp(y_min, y_max);
         let _ = write!(
             d,
             " C {c1x:.1} {c1y:.1}, {c2x:.1} {c2y:.1}, {:.1} {:.1}",

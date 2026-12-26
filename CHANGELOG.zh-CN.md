@@ -4,6 +4,18 @@
 
 本文件记录 `fy-starchart` 各版本的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.1.1] - 2026-12-26
+
+### 修复
+
+- **双轴曲线左右端点严格对齐与单调平滑防回折**：统一将主轴 Star 与可选第二轴累计序列对齐至全图统一日历区间 `[min_date, max_date]`——主轴首点晚于 `min_date` 时自动在左端回补 `(min_date, 0)`，双轴末点早于 `max_date` 时自动水平延续至 `max_date`；同时将第二轴平滑曲线升级为非均匀时间轴 Fritsch-Carlson `monotoneX` 单调三次插值，杜绝非均匀采样间隔下的 X 轴回折打结与水平尾部过冲。
+- **边界 Release 标签不丢弃**：修复发布日期恰好落在 X 轴起点或终点时，顶栏 Release 药丸因中心越出边界检查而被静默过滤的问题；药丸框现自动贴边钳制于绘图区内，并保留精确日历定位虚线（`anchor_x`）；同时对非零修订号版本统一展示完整 `vX.Y.Z` 标签避免重名。
+
+### 新增
+
+- **显式 `--release-source` 选项（`releases` / `tags`）**：默认严格读取正式 GitHub Releases（`releases`），新增显式回退模式 `--release-source tags`（同步支持 `fy-starchart.toml` 的 `release_source` 与 Action 输入 `release-source`），按需筛选 `SemVer` Git Tags 并解析对应提交日期。
+- **自身图表展示与 CI 工程完善**：补充 `cargo-llvm-cov` 与 Codecov OIDC 覆盖率上报、公开仓 `v*` 标签自动双语发版与图表联动工作流、自举 Star History 工作流，并按统一四组顺序整理 README 徽章与居中自适应宽度展示。
+
 ## [0.1.0] - 2026-12-26
 
 ### 新增

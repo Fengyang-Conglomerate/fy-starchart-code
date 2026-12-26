@@ -14,19 +14,26 @@ permissions:
 
 jobs:
   check:
-    name: Stable (fmt / clippy / test / doc / package)
+    name: Stable (fmt / clippy / test / doc / cov / package)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: stable
+      - name: Install CI tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
@@ -37,12 +44,32 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --document-private-items --locked
+      - name: Run coverage and generate LCOV
+        run: |
+          mkdir -p target
+          cargo llvm-cov --locked --lcov --output-path target/lcov.info
+          cargo llvm-cov report --summary-only
+      - name: Upload coverage to Codecov
+        if: github.event.repository.private == false
+        uses: codecov/codecov-action@v5
+        with:
+          files: target/lcov.info
+          use_oidc: true
+          fail_ci_if_error: false
       - name: Verify package
         run: |
           cargo package --locked
           tar -tzf target/package/fy-starchart-*.crate | grep -q '/LICENSE-MIT$'
           tar -tzf target/package/fy-starchart-*.crate | grep -q '/LICENSE-APACHE$'
           tar -tzf target/package/fy-starchart-*.crate | grep -q '/README.md$'
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-lcov
+          path: target/lcov.info
+          if-no-files-found: ignore
+          retention-days: 14
 
   windows:
     name: Windows (test)

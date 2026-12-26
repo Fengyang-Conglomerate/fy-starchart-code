@@ -60,12 +60,14 @@ impl SemVer {
 pub struct PlacedRelease {
     /// Original Git release tag.
     pub tag: String,
-    /// Compact display label for the top track (e.g., `v0.1`, `v1.0`, `v1.2.3`).
+    /// Compact display label for the top track (e.g., `v0.1`, `v1.0`, `v0.2.1`).
     pub label: String,
     /// Release publication date.
     pub date: NaiveDate,
-    /// Center X pixel coordinate on the canvas.
+    /// Center X pixel coordinate of the pill box (clamped inside the plot bounds to prevent edge clipping).
     pub x: f64,
+    /// Exact calendar X pixel coordinate on the timeline (used for the vertical dashed locator line).
+    pub anchor_x: f64,
     /// Pill label width in pixels.
     pub width: f64,
     /// `SemVer` funnel tier (`1` highest, `2` medium, `3` lowest).
@@ -182,15 +184,23 @@ pub fn select_releases(
         let latest_bonus = if is_latest { 30.0 } else { 0.0 };
         let score = base_score + latest_bonus + jump_ratio * 50.0;
 
-        let label = format_compact_label(&rel.tag, parsed, tier);
+        let label = format_compact_label(&rel.tag, parsed);
         let width = (estimate_text_width(&label, 12.0) + 12.0).ceil().max(44.0);
+        let half_w = width / 2.0;
+        // Clamp boundary releases into the plot area while preserving exact calendar anchor_x
+        let pill_x = if plot_w >= width {
+            x.clamp(x0 + half_w, x0 + plot_w - half_w)
+        } else {
+            x0 + plot_w / 2.0
+        };
 
         candidates.push((
             PlacedRelease {
                 tag: rel.tag.clone(),
                 label,
                 date: rel.date,
-                x,
+                x: pill_x,
+                anchor_x: x,
                 width,
                 tier,
                 score,
@@ -216,10 +226,6 @@ pub fn select_releases(
         if cand.tier == 3 && !is_latest && total_count > 4 {
             continue;
         }
-        let half_w = cand.width / 2.0;
-        if cand.x - half_w < x0 - 4.0 || cand.x + half_w > x0 + plot_w + 4.0 {
-            continue;
-        }
         let collides = chosen.iter().any(|existing| {
             let min_gap = min_dx.max(f64::midpoint(existing.width, cand.width) + 8.0);
             (existing.x - cand.x).abs() < min_gap
@@ -233,16 +239,16 @@ pub fn select_releases(
     ReleaseSelection { chosen, all_ticks }
 }
 
-/// Format a compact top-track label: shorten `v1.0.0` to `v1.0` while keeping non-zero patches on
-/// Tier 1 and prerelease suffixes distinguishable.
+/// Format a compact top-track label: shorten `v1.0.0` to `v1.0` while keeping non-zero patch
+/// numbers and prerelease suffixes distinguishable.
 #[must_use]
-fn format_compact_label(raw_tag: &str, parsed: Option<SemVer>, tier: u8) -> String {
+fn format_compact_label(raw_tag: &str, parsed: Option<SemVer>) -> String {
     if let Some(v) = parsed {
         if v.prerelease {
             // Truncate overly long prerelease tags
             return truncate_tag(raw_tag, 12);
         }
-        if v.patch > 0 && tier == 1 {
+        if v.patch > 0 {
             return format!("v{}.{}.{}", v.major, v.minor, v.patch);
         }
         return format!("v{}.{}", v.major, v.minor);

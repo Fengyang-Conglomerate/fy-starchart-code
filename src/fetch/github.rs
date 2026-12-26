@@ -5,13 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use crate::config::ReleaseSource;
 use crate::date::NaiveDate;
 use crate::error::{Error, Result};
 use crate::fetch::{HttpClient, parse_next_link};
 use crate::geo::aggregate_locations;
+use crate::layout::release::SemVer;
 use crate::model::{DailyPoint, OrgHistory, ReleaseEvent, RepoHistory};
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const MAX_TAG_DATE_LOOKUPS: usize = 60;
 
 #[derive(Debug, Deserialize)]
 struct RepoMeta {
@@ -50,6 +53,33 @@ struct GithubRelease {
     prerelease: bool,
     published_at: Option<String>,
     created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubTag {
+    name: String,
+    commit: GithubTagCommit,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubTagCommit {
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubCommitDetail {
+    commit: GithubCommitMeta,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubCommitMeta {
+    committer: Option<GithubCommitPerson>,
+    author: Option<GithubCommitPerson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubCommitPerson {
+    date: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,7 +168,7 @@ pub fn expand_weekly_history(
     cumulative
 }
 
-/// Fetches star history and release events for a single GitHub repository.
+/// Fetches star history and published GitHub Releases for a single repository.
 ///
 /// # Errors
 ///
@@ -147,6 +177,20 @@ pub fn fetch_repo_history(
     client: &HttpClient,
     repo: &str,
     token: Option<&str>,
+) -> Result<RepoHistory> {
+    fetch_repo_history_with_source(client, repo, token, ReleaseSource::Releases)
+}
+
+/// Fetches star history and release events from the configured source (GitHub Releases or opt-in Git Tags).
+///
+/// # Errors
+///
+/// Returns [`Error`] if the repository identifier is malformed, a network request fails, or GitHub returns an error status.
+pub fn fetch_repo_history_with_source(
+    client: &HttpClient,
+    repo: &str,
+    token: Option<&str>,
+    release_source: ReleaseSource,
 ) -> Result<RepoHistory> {
     let (owner, name) = split_owner_repo(repo)?;
     let today = NaiveDate::today_utc();
@@ -169,7 +213,10 @@ pub fn fetch_repo_history(
         )?,
     };
 
-    let releases = fetch_releases(client, owner, name, token)?;
+    let releases = match release_source {
+        ReleaseSource::Releases => fetch_releases(client, owner, name, token)?,
+        ReleaseSource::Tags => fetch_releases_from_tags(client, owner, name, token)?,
+    };
 
     Ok(RepoHistory {
         repo: format!("{owner}/{name}"),
@@ -178,6 +225,21 @@ pub fn fetch_repo_history(
         releases,
         secondary: None,
     })
+}
+
+/// Filters raw `(tag_name, commit_sha)` pairs to loose `SemVer` tags up to `limit`.
+#[must_use]
+pub fn filter_semver_tags(tags: &[(String, String)], limit: usize) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for (name, sha) in tags {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(ver) = SemVer::parse_loose(name) {
+            out.push((name.clone(), sha.clone(), ver.prerelease));
+        }
+    }
+    out
 }
 
 /// Fetches cumulative star history and offline geographic distribution across public repositories of a GitHub organization, incrementally reusing cached user `location` entries.
@@ -515,6 +577,89 @@ fn fetch_releases(
 
     releases.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.tag.cmp(&b.tag)));
     Ok(releases)
+}
+
+fn fetch_releases_from_tags(
+    client: &HttpClient,
+    owner: &str,
+    name: &str,
+    token: Option<&str>,
+) -> Result<Vec<ReleaseEvent>> {
+    let mut raw_tags: Vec<(String, String)> = Vec::new();
+    let mut next_url = Some(format!(
+        "{GITHUB_API_BASE}/repos/{owner}/{name}/tags?per_page=100"
+    ));
+    let mut pages = 0_usize;
+
+    while let Some(url) = next_url.take() {
+        if pages >= 3 {
+            break;
+        }
+        pages += 1;
+        let resp = call_github(client, &url, token, "application/vnd.github+json")?;
+        if resp.status == 404 {
+            break;
+        }
+        if resp.status != 200 {
+            return Err(Error::http(
+                url,
+                format!("HTTP {} ({})", resp.status, snippet(&resp.body)),
+            ));
+        }
+        let items: Vec<GithubTag> =
+            serde_json::from_str(&resp.body).map_err(|e| Error::json("GitHub tags", e))?;
+        if items.is_empty() {
+            break;
+        }
+        for item in items {
+            raw_tags.push((item.name, item.commit.sha));
+        }
+        next_url = resp.link.as_deref().and_then(parse_next_link);
+    }
+
+    let selected = filter_semver_tags(&raw_tags, MAX_TAG_DATE_LOOKUPS);
+    let mut releases = Vec::with_capacity(selected.len());
+    for (tag, sha, prerelease) in selected {
+        if let Some(date) = fetch_commit_date(client, owner, name, &sha, token)? {
+            releases.push(ReleaseEvent {
+                tag,
+                date,
+                prerelease,
+            });
+        }
+    }
+
+    releases.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.tag.cmp(&b.tag)));
+    Ok(releases)
+}
+
+fn fetch_commit_date(
+    client: &HttpClient,
+    owner: &str,
+    name: &str,
+    sha: &str,
+    token: Option<&str>,
+) -> Result<Option<NaiveDate>> {
+    let url = format!("{GITHUB_API_BASE}/repos/{owner}/{name}/commits/{sha}");
+    let resp = call_github(client, &url, token, "application/vnd.github+json")?;
+    if resp.status == 404 || resp.status == 422 {
+        return Ok(None);
+    }
+    if resp.status != 200 {
+        return Err(Error::http(
+            url,
+            format!("HTTP {} ({})", resp.status, snippet(&resp.body)),
+        ));
+    }
+    let detail: GithubCommitDetail =
+        serde_json::from_str(&resp.body).map_err(|e| Error::json("GitHub commit detail", e))?;
+    let raw = detail
+        .commit
+        .committer
+        .as_ref()
+        .map(|p| p.date.as_str())
+        .or_else(|| detail.commit.author.as_ref().map(|p| p.date.as_str()));
+    Ok(raw.and_then(|s| NaiveDate::parse_iso_prefix(s).ok()))
 }
 
 fn fetch_org_public_repos(
