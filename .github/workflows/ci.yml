@@ -49,6 +49,12 @@ jobs:
           mkdir -p target
           cargo llvm-cov --locked --lcov --output-path target/lcov.info
           cargo llvm-cov report --summary-only
+      - name: Verify package
+        run: |
+          cargo package --locked
+          tar -tzf target/package/fy-starchart-*.crate | grep -q '/LICENSE-MIT$'
+          tar -tzf target/package/fy-starchart-*.crate | grep -q '/LICENSE-APACHE$'
+          tar -tzf target/package/fy-starchart-*.crate | grep -q '/README.md$'
       - name: Upload coverage to Codecov
         if: github.event.repository.private == false
         uses: codecov/codecov-action@v5
@@ -56,12 +62,6 @@ jobs:
           files: target/lcov.info
           use_oidc: true
           fail_ci_if_error: false
-      - name: Verify package
-        run: |
-          cargo package --locked
-          tar -tzf target/package/fy-starchart-*.crate | grep -q '/LICENSE-MIT$'
-          tar -tzf target/package/fy-starchart-*.crate | grep -q '/LICENSE-APACHE$'
-          tar -tzf target/package/fy-starchart-*.crate | grep -q '/README.md$'
       - name: Upload coverage report
         uses: actions/upload-artifact@v7
         if: always()
