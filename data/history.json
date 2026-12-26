@@ -1,0 +1,32 @@
+{
+  "schema": "repo",
+  "repo": "Fengyang-Conglomerate/fy-starchart-code",
+  "updated_at": "2026-12-26",
+  "stars": [
+    {
+      "date": "2026-12-26",
+      "value": 0
+    }
+  ],
+  "releases": [
+    {
+      "tag": "v0.1.0",
+      "date": "2026-12-26",
+      "prerelease": false
+    },
+    {
+      "tag": "v0.1.1",
+      "date": "2026-12-26",
+      "prerelease": false
+    }
+  ],
+  "secondary": {
+    "kind": "crates",
+    "points": [
+      {
+        "date": "2026-12-26",
+        "value": 1
+      }
+    ]
+  }
+}
