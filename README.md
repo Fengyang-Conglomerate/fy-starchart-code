@@ -80,6 +80,64 @@ fy-starchart init --output fy-starchart.toml
 fy-starchart render --input data/history.json --config fy-starchart.toml
 ```
 
+### 5. Automated Hosting via GitHub Actions (Composite Action)
+
+Add `.github/workflows/star-history.yml` to refresh and commit static SVGs to a dedicated `star-history` branch automatically (the composite action caches the compiled release binary by source hash via `actions/cache@v6`, reducing repeat runs to a few seconds):
+
+```yaml
+name: Star History
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: star-history
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout or initialize star-history branch
+        shell: bash
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history >/dev/null 2>&1; then
+            git clone --depth 1 --branch star-history "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history-work
+          else
+            mkdir -p star-history-work
+            git -C star-history-work init -b star-history
+            git -C star-history-work remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          fi
+
+      - name: Generate star history charts
+        uses: Fengyang-Conglomerate/fy-starchart-code@v0.1.2
+        with:
+          mode: repo
+          secondary: crates
+          packages: my-crate
+          history-path: star-history-work/data/history.json
+          output-dir: star-history-work/charts
+          token: ${{ github.token }}
+
+      - name: Commit and push to star-history branch
+        shell: bash
+        run: |
+          cd star-history-work
+          git add data/history.json charts/
+          git diff --cached --quiet || (git commit -m "chore(star-history): update charts" && git push origin HEAD:star-history)
+```
+
+> You may also commit a declarative `fy-starchart.toml` and pass only `config: fy-starchart.toml` in `with:` (explicit inputs override individual config fields). For organization dual-panel boards, set `mode: org` and supply a read-only PAT for public organization metadata.
+
 ---
 
 ## Embedding in GitHub README

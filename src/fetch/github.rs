@@ -227,6 +227,23 @@ pub fn fetch_repo_history_with_source(
     })
 }
 
+/// Resolves the effective release date by taking the earlier of `published_at` and `created_at`.
+///
+/// For live releases both timestamps fall on the same day; for retroactively created GitHub Releases
+/// attached to historical tags, GitHub sets `created_at` to the original tag/commit timestamp, so
+/// taking the minimum restores accurate timeline placement.
+#[must_use]
+pub fn resolve_release_date(published_at: Option<&str>, created_at: &str) -> Option<NaiveDate> {
+    let published = published_at.and_then(|s| NaiveDate::parse_iso_prefix(s).ok());
+    let created = NaiveDate::parse_iso_prefix(created_at).ok();
+    match (published, created) {
+        (Some(p), Some(c)) => Some(p.min(c)),
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
 /// Filters raw `(tag_name, commit_sha)` pairs to loose `SemVer` tags up to `limit`.
 #[must_use]
 pub fn filter_semver_tags(tags: &[(String, String)], limit: usize) -> Vec<(String, String, bool)> {
@@ -563,8 +580,7 @@ fn fetch_releases(
             if r.draft {
                 continue;
             }
-            let raw_date = r.published_at.as_deref().unwrap_or(&r.created_at);
-            if let Ok(date) = NaiveDate::parse_iso_prefix(raw_date) {
+            if let Some(date) = resolve_release_date(r.published_at.as_deref(), &r.created_at) {
                 releases.push(ReleaseEvent {
                     tag: r.tag_name,
                     date,

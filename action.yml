@@ -1,6 +1,6 @@
 # Reusable composite GitHub Action for fy-starchart
 name: "fy-starchart"
-description: "Generate self-hosted GitHub star history & organization overview SVG charts and optionally commit to a data branch."
+description: "Generate self-hosted GitHub star history & organization overview SVG charts and incremental JSON snapshots."
 
 inputs:
   mode:
@@ -8,17 +8,17 @@ inputs:
     required: false
     default: "repo"
   target:
-    description: "Target repository (owner/repo, defaults to current repository) or organization name (required in org mode)"
+    description: "Target repository (owner/repo) or organization name; defaults to current repo/org when both target and config are empty"
     required: false
     default: ""
   config:
-    description: "Optional path to a fy-starchart.toml configuration file"
+    description: "Optional path to a fy-starchart.toml configuration file; explicit inputs override config values"
     required: false
     default: ""
   secondary:
-    description: "Secondary metric axis provider: none | crates | npm | pypi | custom"
+    description: "Secondary metric axis provider: none | crates | npm | pypi | custom (leave empty to inherit from config or CLI default none)"
     required: false
-    default: "none"
+    default: ""
   packages:
     description: "Comma-separated package names for the secondary axis (supports multi-package aggregation)"
     required: false
@@ -28,31 +28,31 @@ inputs:
     required: false
     default: ""
   langs:
-    description: "Comma-separated output languages (e.g., en,zh-CN)"
+    description: "Comma-separated output languages (e.g., en,zh-CN; leave empty to inherit from config or CLI default)"
     required: false
-    default: "en,zh-CN"
+    default: ""
   themes:
-    description: "Comma-separated output themes (e.g., dark,light)"
+    description: "Comma-separated output themes (e.g., dark,light; leave empty to inherit from config or CLI default)"
     required: false
-    default: "dark,light"
+    default: ""
   header-style:
-    description: "Header style: badges or legend"
+    description: "Header style: badges or legend (leave empty to inherit from config or CLI default badges)"
     required: false
-    default: "badges"
+    default: ""
   release-source:
     description: "Release event source: releases (default, published GitHub Releases only) or tags (opt-in SemVer Git Tags)"
     required: false
-    default: "releases"
+    default: ""
   output-dir:
-    description: "Output directory for generated SVG files"
+    description: "Output directory for generated SVG files (leave empty to inherit from config or CLI default charts)"
     required: false
-    default: "charts"
+    default: ""
   history-path:
-    description: "Path to the history snapshot JSON file"
+    description: "Path to the history snapshot JSON file (leave empty to inherit from config or CLI default)"
     required: false
-    default: "data/history.json"
+    default: ""
   file-prefix:
-    description: "Output SVG filename prefix (defaults to star-chart or org-overview depending on mode)"
+    description: "Output SVG filename prefix (leave empty to inherit from config or mode default)"
     required: false
     default: ""
   token:
@@ -71,12 +71,30 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Compute fy-starchart source hash
+      id: src-hash
+      shell: bash
+      run: |
+        HASH=$(find "${{ github.action_path }}/src" -type f | sort | xargs sha256sum "${{ github.action_path }}/Cargo.toml" "${{ github.action_path }}/Cargo.lock" | sha256sum | cut -d' ' -f1)
+        echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached fy-starchart binary
+      id: cache-bin
+      uses: actions/cache@v6
+      with:
+        path: |
+          ${{ github.action_path }}/target/release/fy-starchart
+          ${{ github.action_path }}/target/release/fy-starchart.exe
+        key: fy-starchart-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust-toolchain }}-${{ steps.src-hash.outputs.hash }}
+
     - name: Install Rust toolchain
+      if: steps.cache-bin.outputs.cache-hit != 'true'
       uses: dtolnay/rust-toolchain@master
       with:
         toolchain: ${{ inputs.rust-toolchain }}
 
     - name: Build fy-starchart binary
+      if: steps.cache-bin.outputs.cache-hit != 'true'
       shell: bash
       run: cargo build --release --locked --manifest-path "${{ github.action_path }}/Cargo.toml"
 
@@ -100,11 +118,27 @@ runs:
         FY_USER_AGENT: ${{ inputs.user-agent }}
       run: |
         BIN="${{ github.action_path }}/target/release/fy-starchart"
+        if [[ -f "${BIN}.exe" ]]; then
+          BIN="${BIN}.exe"
+        fi
+        chmod +x "$BIN" 2>/dev/null || true
+
         ARGS=()
         if [[ -n "$FY_CONFIG" ]]; then
           ARGS+=(--config "$FY_CONFIG")
         fi
-        ARGS+=(--output-dir "$FY_OUTPUT_DIR" --langs "$FY_LANGS" --themes "$FY_THEMES" --header-style "$FY_HEADER_STYLE")
+        if [[ -n "$FY_OUTPUT_DIR" ]]; then
+          ARGS+=(--output-dir "$FY_OUTPUT_DIR")
+        fi
+        if [[ -n "$FY_LANGS" ]]; then
+          ARGS+=(--langs "$FY_LANGS")
+        fi
+        if [[ -n "$FY_THEMES" ]]; then
+          ARGS+=(--themes "$FY_THEMES")
+        fi
+        if [[ -n "$FY_HEADER_STYLE" ]]; then
+          ARGS+=(--header-style "$FY_HEADER_STYLE")
+        fi
         if [[ -n "$FY_FILE_PREFIX" ]]; then
           ARGS+=(--file-prefix "$FY_FILE_PREFIX")
         fi
@@ -113,11 +147,32 @@ runs:
         fi
 
         if [[ "$FY_MODE" == "org" ]]; then
-          TARGET_ORG="${FY_TARGET:-${GITHUB_REPOSITORY_OWNER}}"
-          "$BIN" org --org "$TARGET_ORG" --history "$FY_HISTORY_PATH" "${ARGS[@]}"
+          ORG_ARGS=()
+          if [[ -n "$FY_TARGET" ]]; then
+            ORG_ARGS+=(--org "$FY_TARGET")
+          elif [[ -z "$FY_CONFIG" ]]; then
+            ORG_ARGS+=(--org "${GITHUB_REPOSITORY_OWNER}")
+          fi
+          if [[ -n "$FY_HISTORY_PATH" ]]; then
+            ORG_ARGS+=(--history "$FY_HISTORY_PATH")
+          fi
+          "$BIN" org "${ORG_ARGS[@]}" "${ARGS[@]}"
         else
-          TARGET_REPO="${FY_TARGET:-${GITHUB_REPOSITORY}}"
-          REPO_ARGS=(--repo "$TARGET_REPO" --history "$FY_HISTORY_PATH" --secondary "$FY_SECONDARY" --release-source "$FY_RELEASE_SOURCE")
+          REPO_ARGS=()
+          if [[ -n "$FY_TARGET" ]]; then
+            REPO_ARGS+=(--repo "$FY_TARGET")
+          elif [[ -z "$FY_CONFIG" ]]; then
+            REPO_ARGS+=(--repo "${GITHUB_REPOSITORY}")
+          fi
+          if [[ -n "$FY_HISTORY_PATH" ]]; then
+            REPO_ARGS+=(--history "$FY_HISTORY_PATH")
+          fi
+          if [[ -n "$FY_SECONDARY" ]]; then
+            REPO_ARGS+=(--secondary "$FY_SECONDARY")
+          fi
+          if [[ -n "$FY_RELEASE_SOURCE" ]]; then
+            REPO_ARGS+=(--release-source "$FY_RELEASE_SOURCE")
+          fi
           if [[ -n "$FY_PACKAGES" ]]; then
             REPO_ARGS+=(--packages "$FY_PACKAGES")
           fi

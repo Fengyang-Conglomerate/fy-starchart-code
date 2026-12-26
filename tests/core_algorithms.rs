@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use fy_starchart::cli::{sample_org_history, sample_repo_history};
+use clap::Parser;
+use fy_starchart::cli::{Cli, run, sample_org_history, sample_repo_history};
 use fy_starchart::config::{ColorOverrides, FileConfig, ReleaseSource, is_valid_hex_color};
 use fy_starchart::date::NaiveDate;
 use fy_starchart::fetch::crates_io::reconstruct_cumulative_from_total;
 use fy_starchart::fetch::custom::load_custom_series;
 use fy_starchart::fetch::github::{
-    aggregate_cumulative_series, expand_weekly_history, filter_semver_tags,
+    aggregate_cumulative_series, expand_weekly_history, filter_semver_tags, resolve_release_date,
 };
 use fy_starchart::geo::aggregate_locations;
 use fy_starchart::geo::dict::resolve_iso2;
@@ -224,6 +225,140 @@ fn boundary_releases_are_clamped_inside_plot_bounds() {
     assert!((edge_sel.chosen[1].anchor_x - 668.0).abs() < 1e-6);
     assert!(edge_sel.chosen[0].x - edge_sel.chosen[0].width / 2.0 >= 64.0 - 1e-6);
     assert!(edge_sel.chosen[1].x + edge_sel.chosen[1].width / 2.0 <= 668.0 + 1e-6);
+
+    // Single-day repos (min_date == max_date) align releases to the right boundary alongside the endpoint dot
+    let single_day = vec![ReleaseEvent {
+        tag: "v0.1.2".into(),
+        date: max_d,
+        prerelease: false,
+    }];
+    let single_sel = select_releases(
+        &single_day,
+        &[DailyPoint {
+            date: max_d,
+            value: 1,
+        }],
+        ReleaseLayoutParams {
+            min_date: max_d,
+            max_date: max_d,
+            x0: 64.0,
+            plot_w: 604.0,
+            max_tags: 6,
+            min_dx: 76.0,
+        },
+    );
+    assert_eq!(single_sel.chosen.len(), 1);
+    assert!((single_sel.chosen[0].anchor_x - 668.0).abs() < 1e-6);
+    assert!(single_sel.chosen[0].x + single_sel.chosen[0].width / 2.0 <= 668.0 + 1e-6);
+}
+
+#[test]
+fn resolve_release_date_prefers_earlier_created_at_for_backfilled_releases() {
+    // Backfilled historical release: created_at reflects original tag date, published_at is backfill day
+    assert_eq!(
+        resolve_release_date(Some("2026-12-26T06:18:09Z"), "2026-11-23T05:18:14Z"),
+        Some(NaiveDate::from_ymd(2026, 11, 23).unwrap())
+    );
+    // Live release: both timestamps fall on the same date
+    assert_eq!(
+        resolve_release_date(Some("2026-12-26T07:31:41Z"), "2026-12-26T07:31:25Z"),
+        Some(NaiveDate::from_ymd(2026, 12, 26).unwrap())
+    );
+    // Missing published_at falls back to created_at
+    assert_eq!(
+        resolve_release_date(None, "2026-12-01T00:00:00Z"),
+        Some(NaiveDate::from_ymd(2026, 12, 1).unwrap())
+    );
+    assert_eq!(resolve_release_date(Some("bad"), "also-bad"), None);
+}
+
+#[test]
+fn cli_init_demo_and_render_config_override_precedence_work() {
+    let dir = std::env::temp_dir().join(format!("fy_starchart_cli_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. init writes template, refuses overwrite without --force, succeeds with --force
+    let cfg_path = dir.join("fy-starchart.toml");
+    let init_cli = Cli::try_parse_from([
+        "fy-starchart",
+        "init",
+        "--output",
+        cfg_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    run(init_cli).unwrap();
+    assert!(cfg_path.exists());
+
+    let init_dup = Cli::try_parse_from([
+        "fy-starchart",
+        "init",
+        "--output",
+        cfg_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(run(init_dup).is_err());
+
+    let init_force = Cli::try_parse_from([
+        "fy-starchart",
+        "init",
+        "--output",
+        cfg_path.to_str().unwrap(),
+        "--force",
+    ])
+    .unwrap();
+    run(init_force).unwrap();
+
+    // 2. demo writes sample JSON snapshots and all showcase SVGs
+    let demo_dir = dir.join("demo");
+    let demo_cli = Cli::try_parse_from([
+        "fy-starchart",
+        "demo",
+        "--output-dir",
+        demo_dir.to_str().unwrap(),
+    ])
+    .unwrap();
+    run(demo_cli).unwrap();
+    let sample_json = demo_dir.join("sample-repo-history.json");
+    assert!(sample_json.exists());
+
+    // 3. Verify CLI > fy-starchart.toml > default precedence:
+    //    config sets header_style = "legend", themes = ["light"], langs = ["zh-CN"], file_prefix = "from-toml";
+    //    CLI overrides only --themes dark while all other settings inherit from TOML.
+    let custom_cfg = dir.join("custom.toml");
+    let render_dir = dir.join("rendered");
+    std::fs::write(
+        &custom_cfg,
+        format!(
+            "output_dir = \"{}\"\nfile_prefix = \"from-toml\"\nthemes = [\"light\"]\nlangs = [\"zh-CN\"]\nheader_style = \"legend\"\nno_animate = true\n",
+            render_dir.to_str().unwrap().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let render_cli = Cli::try_parse_from([
+        "fy-starchart",
+        "render",
+        "--input",
+        sample_json.to_str().unwrap(),
+        "--config",
+        custom_cfg.to_str().unwrap(),
+        "--themes",
+        "dark",
+    ])
+    .unwrap();
+    run(render_cli).unwrap();
+
+    let expected_svg = render_dir.join("from-toml.zh-CN.dark.svg");
+    assert!(expected_svg.exists());
+    assert!(!render_dir.join("from-toml.zh-CN.light.svg").exists());
+    assert!(!render_dir.join("from-toml.en.dark.svg").exists());
+    let content = std::fs::read_to_string(&expected_svg).unwrap();
+    assert!(!content.contains("<style>"));
+    assert!(!content.contains("clipPath"));
+    assert!(content.contains("#0d1117"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
