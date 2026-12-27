@@ -1,25 +1,62 @@
-//! `fy-starchart`: a 100% self-hosted GitHub repository and organization star history SVG chart
-//! generator with zero external service dependencies.
+//! `fy-starchart`: a 100% self-hosted, zero-external-service GitHub repository and organization
+//! star history SVG chart generator.
 //!
-//! This crate provides both a programmatic Rust API and the `fy-starchart` CLI with:
-//! - **Fully self-hosted workflow**: a single binary handles GitHub and package-registry data
-//!   fetching, incremental history snapshot archiving, and static SVG rendering with no external
-//!   links or third-party hosted services;
-//! - **Deterministic cross-platform layout**: monospace text-width estimation, linear Nice Numbers
-//!   dual-axis grid alignment, a three-tier `SemVer` funnel with greedy NMS collision avoidance for
-//!   80+ releases, and four-direction milestone placement;
-//! - **Native GitHub README compatibility**: pure CSS `@keyframes` animations (with
+//! This crate provides both a programmatic Rust API and a CLI binary with the following highlights:
+//! - **Fully self-hosted**: a single binary fetches GitHub / package registry data, maintains
+//!   incremental JSON history snapshots, and renders static SVGs with zero external links or
+//!   third-party online services;
+//! - **Opt-in feature gating**: `cli` and `fetch` are enabled by default; disable default features
+//!   (`default-features = false`) when embedding as a pure offline, zero-network layout and SVG
+//!   rendering library;
+//! - **Static refinement type boundaries**: [`refined::HexColor`], [`refined::CountryCode`],
+//!   [`refined::RepoId`], and [`refined::NonEmptyPoints`] built on `fy-refine` enforce core
+//!   invariants at compile time;
+//! - **Deterministic cross-platform layout**: monospace width estimation, Nice Numbers dual-axis
+//!   aligned grids, a three-tier `SemVer` funnel + greedy NMS preventing overlap across 80+
+//!   releases, and four-direction milestone collision avoidance;
+//! - **GitHub README native compatibility**: pure CSS `@keyframes` animations (with
 //!   `prefers-reduced-motion` static fallback) and batch generation across languages and
 //!   dark/light themes;
-//! - **Offline global heatmap**: built-in offline country/city gazetteer and simplified vector
-//!   world map with zero external geocoding API dependencies.
+//! - **Offline global heatmap**: built-in country/city gazetteer and simplified vector world map
+//!   with zero external geocoding API calls.
+//!
+//! # Quick Start (Offline Rendering API)
+//!
+//! ```
+//! use fy_starchart::config::{Lang, Theme};
+//! use fy_starchart::date::NaiveDate;
+//! use fy_starchart::model::{DailyPoint, RepoHistory};
+//! use fy_starchart::render::{RenderOptions, render_repo};
+//!
+//! let history = RepoHistory {
+//!     repo: "Fengyang-Conglomerate/fy-starchart-code".to_string(),
+//!     updated_at: NaiveDate::from_ymd(2026, 12, 26).unwrap(),
+//!     stars: vec![
+//!         DailyPoint { date: NaiveDate::from_ymd(2026, 10, 1).unwrap(), value: 12 },
+//!         DailyPoint { date: NaiveDate::from_ymd(2026, 12, 26).unwrap(), value: 180 },
+//!     ],
+//!     releases: vec![],
+//!     secondary: None,
+//! };
+//!
+//! let svg = render_repo(&history, Theme::Dark, Lang::En, &RenderOptions::default());
+//! assert!(svg.starts_with("<svg "));
+//! assert!(svg.contains("fy-starchart-code"));
+//! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+#[cfg(feature = "cli")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cli")))]
 pub mod cli;
 pub mod config;
 pub mod date;
 pub mod error;
+#[cfg(feature = "fetch")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fetch")))]
 pub mod fetch;
 pub mod geo;
 pub mod layout;
 pub mod model;
+pub mod refined;
 pub mod render;

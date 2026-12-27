@@ -1,5 +1,14 @@
-//! Zero-dependency proleptic Gregorian calendar date (`YYYY-MM-DD`), based on Howard Hinnant's
-//! deterministic civil calendar algorithm.
+//! Zero-dependency Gregorian calendar date engine (`YYYY-MM-DD`), based on Howard Hinnant's deterministic civil date algorithm.
+//!
+//! # Examples
+//!
+//! ```
+//! use fy_starchart::date::NaiveDate;
+//!
+//! let d = NaiveDate::parse_iso_prefix("2026-12-26T08:00:00Z").unwrap();
+//! assert_eq!(d.format_ym(), "2026-12");
+//! assert_eq!(d.add_days(6).to_string(), "2027-01-01");
+//! ```
 
 use std::fmt;
 use std::str::FromStr;
@@ -18,12 +27,11 @@ pub struct NaiveDate {
 }
 
 impl NaiveDate {
-    /// Construct and validate a Gregorian calendar date.
+    /// Constructs and validates a Gregorian calendar date.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `month` is outside `1..=12` or `day` exceeds the number
-    /// of days in that month.
+    /// Returns [`Error::InvalidInput`] if `month` is outside `1..=12` or `day` exceeds the number of days in that month.
     pub fn from_ymd(year: i32, month: u8, day: u8) -> Result<Self> {
         if !(1..=12).contains(&month) {
             return Err(Error::InvalidInput(format!(
@@ -39,7 +47,7 @@ impl NaiveDate {
         Ok(Self { year, month, day })
     }
 
-    /// Return the current UTC date.
+    /// Returns the current UTC date.
     #[must_use]
     pub fn today_utc() -> Self {
         let secs = SystemTime::now()
@@ -48,17 +56,17 @@ impl NaiveDate {
         Self::from_unix_timestamp(secs)
     }
 
-    /// Convert a Unix timestamp in seconds (UTC) to a calendar date.
+    /// Converts a Unix timestamp in seconds (UTC) to a calendar date.
     #[must_use]
     pub fn from_unix_timestamp(secs: i64) -> Self {
         let days = secs.div_euclid(86_400);
         Self::from_unix_days(days)
     }
 
-    /// Convert signed days since `1970-01-01` to a calendar date.
+    /// Converts signed days since `1970-01-01` to a calendar date.
     #[must_use]
     pub fn from_unix_days(z: i64) -> Self {
-        // Howard Hinnant's civil_from_days algorithm: pure integer, exact across all Gregorian years
+        // Howard Hinnant's civil_from_days algorithm: pure integer, exact, works across any Gregorian year
         let z = z + 719_468;
         let era = z.div_euclid(146_097);
         let doe = z - era * 146_097; // [0, 146096]
@@ -76,7 +84,7 @@ impl NaiveDate {
         }
     }
 
-    /// Convert to signed days since `1970-01-01`.
+    /// Converts this date to signed days since `1970-01-01`.
     #[must_use]
     pub const fn to_unix_days(self) -> i64 {
         let y = self.year as i64 - if self.month <= 2 { 1 } else { 0 };
@@ -90,24 +98,25 @@ impl NaiveDate {
         era * 146_097 + doe - 719_468
     }
 
-    /// Offset by the given number of days (positive forward, negative backward).
+    /// Shifts this date by `delta` days (positive moves forward, negative moves backward).
     #[must_use]
     pub fn add_days(self, delta: i64) -> Self {
         Self::from_unix_days(self.to_unix_days() + delta)
     }
 
-    /// Return the signed day difference (`self - other`).
+    /// Returns the signed day difference (`self - other`).
     #[must_use]
     pub const fn days_since(self, other: Self) -> i64 {
         self.to_unix_days() - other.to_unix_days()
     }
 
-    /// Parse a date from the leading prefix of an ISO 8601 date or timestamp (e.g., `2026-12-26`
-    /// or `2026-12-26T08:00:00Z`).
+    /// Extracts a date from an ISO 8601 date or timestamp prefix (e.g. `2026-12-26` or `2026-12-26T08:00:00Z`).
+    ///
+    /// If a time suffix follows the date, byte 11 must be `T`, `t`, or space `' '`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if the first 10 bytes do not form a valid `YYYY-MM-DD` date.
+    /// Returns [`Error::InvalidInput`] if the first 10 bytes are not a valid `YYYY-MM-DD` date or the trailing separator is invalid.
     pub fn parse_iso_prefix(input: &str) -> Result<Self> {
         let trimmed = input.trim();
         let date_part = trimmed.get(..10).ok_or_else(|| {
@@ -115,41 +124,48 @@ impl NaiveDate {
                 "date string too short (expected YYYY-MM-DD): {trimmed}"
             ))
         })?;
+        if let Some(&sep) = trimmed.as_bytes().get(10)
+            && !matches!(sep, b'T' | b't' | b' ')
+        {
+            return Err(Error::InvalidInput(format!(
+                "invalid ISO timestamp separator after date in '{trimmed}'"
+            )));
+        }
         date_part.parse()
     }
 
-    /// Format as a year-month X-axis label (`YYYY-MM`).
+    /// Formats this date as an X-axis year-month label (`YYYY-MM`).
     #[must_use]
     pub fn format_ym(self) -> String {
         format!("{:04}-{:02}", self.year, self.month)
     }
 
-    /// Return the year.
+    /// Returns the calendar year.
     #[must_use]
     pub const fn year(self) -> i32 {
         self.year
     }
 
-    /// Return the month (`1..=12`).
+    /// Returns the month (`1..=12`).
     #[must_use]
     pub const fn month(self) -> u8 {
         self.month
     }
 
-    /// Return the day of month (`1..=31`).
+    /// Returns the day of month (`1..=31`).
     #[must_use]
     pub const fn day(self) -> u8 {
         self.day
     }
 }
 
-/// Return whether `year` is a leap year in the Gregorian calendar.
+/// Returns `true` if `year` is a Gregorian leap year.
 #[must_use]
 const fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
-/// Return the number of days in the given year and month.
+/// Returns the number of days in the given Gregorian year and month.
 #[must_use]
 const fn days_in_month(year: i32, month: u8) -> u8 {
     match month {
@@ -177,7 +193,13 @@ impl FromStr for NaiveDate {
 
     fn from_str(s: &str) -> Result<Self> {
         let bytes = s.as_bytes();
-        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        if bytes.len() != 10
+            || bytes[4] != b'-'
+            || bytes[7] != b'-'
+            || !bytes[0..4].iter().all(u8::is_ascii_digit)
+            || !bytes[5..7].iter().all(u8::is_ascii_digit)
+            || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
             return Err(Error::InvalidInput(format!(
                 "expected YYYY-MM-DD date, got '{s}'"
             )));

@@ -41,13 +41,17 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --no-default-features --lib --locked -- -D warnings
       - name: Run tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --no-default-features --locked
       - name: Doc check
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --document-private-items --locked
+        run: cargo doc --no-deps --document-private-items --all-features --locked
       - name: Run coverage and generate LCOV
         run: |
           mkdir -p target

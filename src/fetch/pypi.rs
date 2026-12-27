@@ -1,4 +1,4 @@
-//! `PyPI` (`pypistats.org`) downloads adapter: fetches trailing 180-day daily totals and stitches them onto prior snapshots for long-term accumulation.
+//! `PyPI` (`pypistats.org`) downloads adapter: fetches trailing 180-day daily counts and accumulates incrementally across snapshots.
 
 use std::collections::BTreeMap;
 
@@ -8,8 +8,6 @@ use crate::date::NaiveDate;
 use crate::error::{Error, Result};
 use crate::fetch::HttpClient;
 use crate::model::{DailyPoint, SecondaryKind, SecondarySeries};
-
-const PYPISTATS_API_BASE: &str = "https://pypistats.org/api/packages";
 
 #[derive(Debug, Deserialize)]
 struct PypiOverallResponse {
@@ -23,11 +21,11 @@ struct PypiDayRow {
     downloads: u64,
 }
 
-/// Fetches trailing 180-day downloads for one or more `PyPI` packages and continues accumulating from an existing snapshot baseline.
+/// Fetches trailing 180-day downloads for one or more `PyPI` packages and continues accumulation from an existing archived baseline.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if the package list is empty, a network request fails, or response JSON parsing fails.
+/// Returns [`Error`] if the package list is empty, a network request fails, or response parsing fails.
 pub fn fetch_pypi_downloads(
     client: &HttpClient,
     packages: &[String],
@@ -35,7 +33,12 @@ pub fn fetch_pypi_downloads(
     label_en: Option<String>,
     label_zh: Option<String>,
 ) -> Result<SecondarySeries> {
-    if packages.is_empty() {
+    let valid_packages: Vec<String> = packages
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if valid_packages.is_empty() {
         return Err(Error::InvalidInput(
             "at least one package name is required for PyPI secondary axis".into(),
         ));
@@ -44,12 +47,8 @@ pub fn fetch_pypi_downloads(
     let today = NaiveDate::today_utc();
     let mut daily_deltas: BTreeMap<NaiveDate, u64> = BTreeMap::new();
 
-    for pkg in packages {
-        let trimmed = pkg.trim().to_lowercase();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let url = format!("{PYPISTATS_API_BASE}/{trimmed}/overall?mirrors=false");
+    for trimmed in valid_packages {
+        let url = format!("{}/{trimmed}/overall?mirrors=false", client.pypi_api_base());
         let resp = client.get_raw(&url, &[("Accept", "application/json")], 3)?;
         if resp.status != 200 {
             return Err(Error::http(url, format!("HTTP {}", resp.status)));
@@ -63,7 +62,7 @@ pub fn fetch_pypi_downloads(
         }
     }
 
-    // If an existing snapshot is available, continue from the last archived point before the 180-day window so older history is never lost
+    // If an existing snapshot is present, continue accumulating from the last archived point before the 180-day window so older history is never lost.
     let first_new_date = daily_deltas.keys().next().copied();
     let base_before_window = existing.zip(first_new_date).map_or(0, |(s, first)| {
         s.points

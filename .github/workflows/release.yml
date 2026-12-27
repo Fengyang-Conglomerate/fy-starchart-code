@@ -1,4 +1,4 @@
-# Automatically create a bilingual GitHub Release on public v* tags and refresh the star-history branch
+# Automatically create a bilingual GitHub Release on v* tags in the public repository and refresh the star-history branch
 name: Release
 
 on:
@@ -53,7 +53,7 @@ jobs:
           if en:
               parts.append(en)
           if zh and zh != en:
-              parts.append("---\n\n## \u4e2d\u6587\u66f4\u65b0\u8bf4\u660e\n\n" + zh)
+              parts.append("---\n\n## 中文更新说明\n\n" + zh)
           if not parts:
               parts.append(f"Release `v{version}`.")
           print("\n\n".join(parts))
@@ -80,50 +80,6 @@ jobs:
     name: Refresh Star History Charts
     needs: release
     if: github.event.repository.private == false
-    concurrency:
-      group: star-history
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Checkout or initialize star-history branch
-        shell: bash
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history >/dev/null 2>&1; then
-            git clone --depth 1 --branch star-history "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history-work
-          else
-            mkdir -p star-history-work
-            git -C star-history-work init -b star-history
-            git -C star-history-work remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          fi
-
-      - name: Generate star history charts via fy-starchart
-        uses: ./
-        with:
-          mode: repo
-          target: ${{ github.repository }}
-          secondary: crates
-          packages: fy-starchart
-          langs: en,zh-CN
-          themes: dark,light
-          header-style: badges
-          history-path: star-history-work/data/history.json
-          output-dir: star-history-work/charts
-          file-prefix: star-chart
-          token: ${{ github.token }}
-
-      - name: Commit and push updated charts to star-history branch
-        shell: bash
-        run: |
-          cd star-history-work
-          git add data/history.json charts/
-          if git diff --cached --quiet; then
-            echo "No changes to star history data or charts."
-            exit 0
-          fi
-          git commit -m "chore(star-history): update star history charts"
-          git push origin HEAD:star-history
+    permissions:
+      contents: write
+    uses: ./.github/workflows/star-history.yml

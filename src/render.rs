@@ -1,4 +1,25 @@
-//! Dual-theme, multilingual SVG rendering engine with pure-CSS animations.
+//! Dual-theme, bilingual pure-CSS animated SVG rendering engine.
+//!
+//! # Examples
+//!
+//! ```
+//! use fy_starchart::config::{ColorOverrides, Lang, Theme};
+//! use fy_starchart::model::sample_org_history;
+//! use fy_starchart::refined::parse_hex_color;
+//! use fy_starchart::render::{RenderOptions, render_org};
+//!
+//! let options = RenderOptions {
+//!     no_animate: true,
+//!     colors: ColorOverrides {
+//!         dark_primary: Some(parse_hex_color("#f59e0b").unwrap()),
+//!         ..ColorOverrides::default()
+//!     },
+//!     ..RenderOptions::default()
+//! };
+//! let svg = render_org(&sample_org_history(), Theme::Dark, Lang::ZhCn, &options);
+//! assert!(svg.contains(r#"viewBox="0 0 740 320""#));
+//! assert!(!svg.contains("<style>"));
+//! ```
 
 pub mod css;
 pub mod org;
@@ -16,11 +37,11 @@ use crate::model::{HistorySnapshot, OrgHistory, RepoHistory};
 pub struct RenderOptions {
     /// Header style (defaults to self-drawn two-tone pill badges, `HeaderStyle::Badges`).
     pub header_style: HeaderStyle,
-    /// Disables pure-CSS animations when `true` (defaults to `false`).
+    /// Disables pure-CSS animations when `true` (default `false`).
     pub no_animate: bool,
-    /// Maximum number of curated release tags shown in the top track (defaults to `6`).
+    /// Maximum number of featured release tags in the header track (default `6`).
     pub max_release_tags: usize,
-    /// Optional primary/secondary color overrides.
+    /// Optional primary and secondary color overrides.
     pub colors: ColorOverrides,
 }
 
@@ -35,18 +56,18 @@ impl Default for RenderOptions {
     }
 }
 
-/// Record of a batch-rendered SVG file written to disk.
+/// Metadata for an SVG file written during batch rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedFile {
-    /// Output language.
+    /// Rendered language.
     pub lang: Lang,
-    /// Output theme.
+    /// Rendered theme.
     pub theme: Theme,
     /// Output file path.
     pub path: PathBuf,
 }
 
-/// Batch-renders and writes SVG files across a language x theme matrix (e.g., `star-chart.en.dark.svg`).
+/// Renders and writes SVG files across a language x theme matrix (e.g., `star-chart.en.dark.svg`).
 ///
 /// # Errors
 ///
@@ -85,7 +106,7 @@ pub fn render_snapshot_batch(
     Ok(written)
 }
 
-/// Directly renders a single-repository SVG string.
+/// Renders a single-repository SVG string directly.
 #[must_use]
 pub fn render_repo(
     history: &RepoHistory,
@@ -96,7 +117,7 @@ pub fn render_repo(
     repo::render_repo_svg(history, theme, lang, options)
 }
 
-/// Directly renders an organization dual-panel board SVG string.
+/// Renders a dual-panel organization overview SVG string directly.
 #[must_use]
 pub fn render_org(
     history: &OrgHistory,

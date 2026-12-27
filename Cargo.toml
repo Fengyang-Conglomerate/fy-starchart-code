@@ -1,6 +1,6 @@
 [package]
 name = "fy-starchart"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -12,12 +12,35 @@ categories = ["command-line-utilities", "visualization", "development-tools"]
 readme = "README.md"
 exclude = [".github/", ".gitignore", "action.yml", "*.zh-CN.md"]
 
+[features]
+# Enable both fetching and CLI by default; downstream crates can use `default-features = false` for a pure offline layout and SVG rendering engine
+default = ["cli", "fetch"]
+# Enable the GitHub / crates.io / npm / PyPI network fetching layer
+fetch = ["dep:ureq"]
+# Enable the CLI interface and binary entrypoint (implies `fetch`)
+cli = ["fetch", "dep:clap"]
+
+[[bin]]
+name = "fy-starchart"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "fetch_and_cli_e2e"
+path = "tests/fetch_and_cli_e2e.rs"
+required-features = ["cli"]
+
 [dependencies]
-clap = { version = "4.6", features = ["derive", "env"] }
+clap = { version = "4.6", features = ["derive", "env"], optional = true }
+fy-refine = { version = "0.3", default-features = false, features = ["std", "serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.0"
-ureq = "3.6"
+ureq = { version = "3.6", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 unreachable_pub = "warn"
@@ -32,7 +55,7 @@ cargo = { level = "warn", priority = -1 }
 todo = "warn"
 unimplemented = "warn"
 dbg_macro = "warn"
-# Plot coordinates and pixel width measurement involve many small-range int/float conversions; allow explicit casts for clarity
+# Chart coordinates and pixel width estimation involve many small-range int/float conversions; allow explicit casts for concise, readable geometry code
 cast_precision_loss = "allow"
 cast_possible_truncation = "allow"
 cast_sign_loss = "allow"

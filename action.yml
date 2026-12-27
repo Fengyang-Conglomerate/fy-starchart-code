@@ -1,22 +1,22 @@
-# Reusable composite GitHub Action for fy-starchart
+# Reusable Composite GitHub Action for fy-starchart
 name: "fy-starchart"
 description: "Generate self-hosted GitHub star history & organization overview SVG charts and incremental JSON snapshots."
 
 inputs:
   mode:
-    description: "Execution mode: repo (single repository) or org (organization overview board)"
+    description: "Execution mode: repo (single repository) or org (organization overview dual-panel board)"
     required: false
     default: "repo"
   target:
-    description: "Target repository (owner/repo) or organization name; defaults to current repo/org when both target and config are empty"
+    description: "Target repository (owner/repo) or organization login; defaults to the current repository/organization when empty and no config file is provided"
     required: false
     default: ""
   config:
-    description: "Optional path to a fy-starchart.toml configuration file; explicit inputs override config values"
+    description: "Optional path to a fy-starchart.toml config file; explicit Action inputs take precedence over config values"
     required: false
     default: ""
   secondary:
-    description: "Secondary metric axis provider: none | crates | npm | pypi | custom (leave empty to inherit from config or CLI default none)"
+    description: "Secondary metric axis provider: none | crates | npm | pypi | custom (inherits config or CLI default 'none' when empty)"
     required: false
     default: ""
   packages:
@@ -24,43 +24,79 @@ inputs:
     required: false
     default: ""
   custom-file:
-    description: "Path to a custom time-series file (used when secondary=custom)"
+    description: "Path to a local custom time-series file (used when secondary=custom)"
+    required: false
+    default: ""
+  secondary-label-en:
+    description: "Optional custom English label for the secondary axis"
+    required: false
+    default: ""
+  secondary-label-zh:
+    description: "Optional custom Chinese label for the secondary axis"
+    required: false
+    default: ""
+  exclude-repos:
+    description: "Comma-separated repository names to exclude in org mode (e.g. .github)"
     required: false
     default: ""
   langs:
-    description: "Comma-separated output languages (e.g., en,zh-CN; leave empty to inherit from config or CLI default)"
+    description: "Comma-separated output languages (e.g. en,zh-CN; inherits config or default when empty)"
     required: false
     default: ""
   themes:
-    description: "Comma-separated output themes (e.g., dark,light; leave empty to inherit from config or CLI default)"
+    description: "Comma-separated output themes (e.g. dark,light; inherits config or default when empty)"
     required: false
     default: ""
   header-style:
-    description: "Header style: badges or legend (leave empty to inherit from config or CLI default badges)"
+    description: "Header metric style: badges or legend (inherits config or default 'badges' when empty)"
+    required: false
+    default: ""
+  no-animate:
+    description: "Optional animation toggle: 'true' disables pure CSS animations, 'false' explicitly enables them; inherits config or default when empty"
+    required: false
+    default: ""
+  max-release-tags:
+    description: "Maximum number of curated release pills in the top track (0 hides top pills; inherits config or default 6 when empty)"
     required: false
     default: ""
   release-source:
     description: "Release event source: releases (default, published GitHub Releases only) or tags (opt-in SemVer Git Tags)"
     required: false
     default: ""
+  dark-primary:
+    description: "Optional dark-mode primary accent hex color override (#RGB or #RRGGBB)"
+    required: false
+    default: ""
+  light-primary:
+    description: "Optional light-mode primary accent hex color override (#RGB or #RRGGBB)"
+    required: false
+    default: ""
+  dark-secondary:
+    description: "Optional dark-mode secondary accent hex color override (#RGB or #RRGGBB)"
+    required: false
+    default: ""
+  light-secondary:
+    description: "Optional light-mode secondary accent hex color override (#RGB or #RRGGBB)"
+    required: false
+    default: ""
   output-dir:
-    description: "Output directory for generated SVG files (leave empty to inherit from config or CLI default charts)"
+    description: "Output directory for generated SVGs (inherits config or default 'charts' when empty)"
     required: false
     default: ""
   history-path:
-    description: "Path to the history snapshot JSON file (leave empty to inherit from config or CLI default)"
+    description: "Incremental history JSON snapshot path (inherits config or default data/history.json / data/org-history.json when empty)"
     required: false
     default: ""
   file-prefix:
-    description: "Output SVG filename prefix (leave empty to inherit from config or mode default)"
+    description: "Output SVG filename prefix (inherits config or defaults to star-chart / org-overview by mode when empty)"
     required: false
     default: ""
   token:
-    description: "GitHub API token (defaults to github.token for repo mode; for org region stats, a PAT with read access to the org is recommended)"
+    description: "GitHub API token (defaults to github.token for single repos; a PAT with read access is recommended for org-mode stargazer locations)"
     required: false
     default: "${{ github.token }}"
   user-agent:
-    description: "Optional custom HTTP User-Agent (including contact info is recommended when querying crates.io)"
+    description: "Optional custom HTTP User-Agent (contact info recommended when querying crates.io)"
     required: false
     default: ""
   rust-toolchain:
@@ -75,7 +111,12 @@ runs:
       id: src-hash
       shell: bash
       run: |
-        HASH=$(find "${{ github.action_path }}/src" -type f | sort | xargs sha256sum "${{ github.action_path }}/Cargo.toml" "${{ github.action_path }}/Cargo.lock" | sha256sum | cut -d' ' -f1)
+        HASH=$(
+          {
+            sha256sum "${{ github.action_path }}/Cargo.toml" "${{ github.action_path }}/Cargo.lock"
+            find "${{ github.action_path }}/src" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+          } | sha256sum | cut -d' ' -f1
+        )
         echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
 
     - name: Restore cached fy-starchart binary
@@ -108,10 +149,19 @@ runs:
         FY_SECONDARY: ${{ inputs.secondary }}
         FY_PACKAGES: ${{ inputs.packages }}
         FY_CUSTOM_FILE: ${{ inputs.custom-file }}
+        FY_SECONDARY_LABEL_EN: ${{ inputs.secondary-label-en }}
+        FY_SECONDARY_LABEL_ZH: ${{ inputs.secondary-label-zh }}
+        FY_EXCLUDE_REPOS: ${{ inputs.exclude-repos }}
         FY_LANGS: ${{ inputs.langs }}
         FY_THEMES: ${{ inputs.themes }}
         FY_HEADER_STYLE: ${{ inputs.header-style }}
+        FY_NO_ANIMATE: ${{ inputs.no-animate }}
+        FY_MAX_RELEASE_TAGS: ${{ inputs.max-release-tags }}
         FY_RELEASE_SOURCE: ${{ inputs.release-source }}
+        FY_DARK_PRIMARY: ${{ inputs.dark-primary }}
+        FY_LIGHT_PRIMARY: ${{ inputs.light-primary }}
+        FY_DARK_SECONDARY: ${{ inputs.dark-secondary }}
+        FY_LIGHT_SECONDARY: ${{ inputs.light-secondary }}
         FY_OUTPUT_DIR: ${{ inputs.output-dir }}
         FY_HISTORY_PATH: ${{ inputs.history-path }}
         FY_FILE_PREFIX: ${{ inputs.file-prefix }}
@@ -139,6 +189,29 @@ runs:
         if [[ -n "$FY_HEADER_STYLE" ]]; then
           ARGS+=(--header-style "$FY_HEADER_STYLE")
         fi
+        if [[ "$FY_NO_ANIMATE" == "true" ]]; then
+          ARGS+=(--no-animate)
+        elif [[ "$FY_NO_ANIMATE" == "false" ]]; then
+          ARGS+=(--animate)
+        elif [[ -n "$FY_NO_ANIMATE" ]]; then
+          echo "::error::Invalid no-animate input '$FY_NO_ANIMATE' (expected 'true' or 'false')."
+          exit 1
+        fi
+        if [[ -n "$FY_MAX_RELEASE_TAGS" ]]; then
+          ARGS+=(--max-release-tags "$FY_MAX_RELEASE_TAGS")
+        fi
+        if [[ -n "$FY_DARK_PRIMARY" ]]; then
+          ARGS+=(--dark-primary "$FY_DARK_PRIMARY")
+        fi
+        if [[ -n "$FY_LIGHT_PRIMARY" ]]; then
+          ARGS+=(--light-primary "$FY_LIGHT_PRIMARY")
+        fi
+        if [[ -n "$FY_DARK_SECONDARY" ]]; then
+          ARGS+=(--dark-secondary "$FY_DARK_SECONDARY")
+        fi
+        if [[ -n "$FY_LIGHT_SECONDARY" ]]; then
+          ARGS+=(--light-secondary "$FY_LIGHT_SECONDARY")
+        fi
         if [[ -n "$FY_FILE_PREFIX" ]]; then
           ARGS+=(--file-prefix "$FY_FILE_PREFIX")
         fi
@@ -153,11 +226,14 @@ runs:
           elif [[ -z "$FY_CONFIG" ]]; then
             ORG_ARGS+=(--org "${GITHUB_REPOSITORY_OWNER}")
           fi
+          if [[ -n "$FY_EXCLUDE_REPOS" ]]; then
+            ORG_ARGS+=(--exclude-repos "$FY_EXCLUDE_REPOS")
+          fi
           if [[ -n "$FY_HISTORY_PATH" ]]; then
             ORG_ARGS+=(--history "$FY_HISTORY_PATH")
           fi
           "$BIN" org "${ORG_ARGS[@]}" "${ARGS[@]}"
-        else
+        elif [[ "$FY_MODE" == "repo" ]]; then
           REPO_ARGS=()
           if [[ -n "$FY_TARGET" ]]; then
             REPO_ARGS+=(--repo "$FY_TARGET")
@@ -179,5 +255,14 @@ runs:
           if [[ -n "$FY_CUSTOM_FILE" ]]; then
             REPO_ARGS+=(--custom-file "$FY_CUSTOM_FILE")
           fi
+          if [[ -n "$FY_SECONDARY_LABEL_EN" ]]; then
+            REPO_ARGS+=(--secondary-label-en "$FY_SECONDARY_LABEL_EN")
+          fi
+          if [[ -n "$FY_SECONDARY_LABEL_ZH" ]]; then
+            REPO_ARGS+=(--secondary-label-zh "$FY_SECONDARY_LABEL_ZH")
+          fi
           "$BIN" repo "${REPO_ARGS[@]}" "${ARGS[@]}"
+        else
+          echo "::error::Invalid mode input '$FY_MODE' (expected 'repo' or 'org')."
+          exit 1
         fi

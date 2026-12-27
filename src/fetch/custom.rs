@@ -1,4 +1,4 @@
-//! Custom local time-series adapter: supports standard JSON and CSV (`date,value`) files for any third-party ecosystem.
+//! Custom local time-series file adapter: supports standard JSON and CSV (`date,value`) for arbitrary third-party ecosystems.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,18 +21,18 @@ enum CustomJsonPayload {
 /// Supports three input formats:
 /// - JSON array: `[{"date": "2026-01-01", "value": 120}, ...]`
 /// - JSON object: `{"points": [{"date": "2026-01-01", "value": 120}, ...]}`
-/// - CSV text (optional `date,value` header): `2026-01-01,120`
+/// - CSV text (with optional `date,value` header): `2026-01-01,120`
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if reading the file fails, the format is invalid, or no valid points are present.
+/// Returns [`Error`] if reading fails, the format is invalid, or no valid data points are present.
 pub fn load_custom_series(
     path: &Path,
     label_en: Option<String>,
     label_zh: Option<String>,
 ) -> Result<SecondarySeries> {
     let raw = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    let trimmed = raw.trim();
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidInput(format!(
             "custom series file is empty: {}",
@@ -76,6 +76,7 @@ pub fn load_custom_series(
 
 fn parse_csv_points(content: &str, path: &Path) -> Result<Vec<DailyPoint>> {
     let mut out = Vec::new();
+    let mut seen_header = false;
     for (idx, line) in content.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -90,8 +91,9 @@ fn parse_csv_points(content: &str, path: &Path) -> Result<Vec<DailyPoint>> {
         };
         let lhs = lhs.trim();
         let rhs = rhs.trim();
-        // Skip optional first-line header (e.g., date,value)
-        if idx == 0 && lhs.eq_ignore_ascii_case("date") {
+        // Skip the first non-comment header row (allowing leading `#` comments or blank lines).
+        if out.is_empty() && !seen_header && lhs.eq_ignore_ascii_case("date") {
+            seen_header = true;
             continue;
         }
         let date = NaiveDate::parse_iso_prefix(lhs)?;

@@ -1,13 +1,14 @@
-# Periodically generate repository Star & crates.io download history SVGs on the star-history branch
+# Periodically generate GitHub star and crates.io download history SVGs and archive them to the star-history branch
 name: Star History
 
 on:
   schedule:
-    # Daily refresh at 02:20 UTC
+    # Refresh daily at 02:20 UTC
     - cron: "20 2 * * *"
   release:
     types: [published]
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: star-history

@@ -1,78 +1,78 @@
-//! Dark/light color palettes (amber-gold primary + `crates.io` forest-green secondary, with optional brand overrides) and EN / zh-CN copy tables.
+//! Dark/light color palettes (amber gold primary + `crates.io` forest green secondary, with custom color overrides) and EN / zh-CN UI copy tables.
 
 use crate::config::{ColorOverrides, Lang, Theme};
 
-/// Complete visual color palette for chart rendering.
+/// Complete visual color palette for charts.
 #[derive(Debug, Clone)]
 pub struct Palette {
     /// Main card background color.
     pub bg: String,
-    /// Secondary panel and progress bar track background color.
+    /// Secondary panel / progress bar track background color.
     pub panel: String,
-    /// Outer border, divider, and badge stroke color.
+    /// Outer border, divider, and subtle badge stroke color.
     pub border: String,
     /// Primary title and foreground text color.
     pub fg: String,
-    /// Axis ticks and secondary annotation text color.
+    /// Axis tick and secondary annotation color.
     pub sub: String,
     /// Horizontal dashed gridline color.
     pub grid: String,
-    /// Primary star line and milestone stroke/text color.
+    /// Primary star curve and milestone stroke/text color.
     pub star_primary: String,
     /// Milestone pill background color.
     pub star_pill_bg: String,
-    /// Right-half background color for the stars badge.
+    /// Star badge right-segment background color.
     pub star_badge_bg: String,
-    /// Secondary series stroke, right-axis ticks, and release tag text/border color.
+    /// Secondary curve, right-axis tick, and release pill stroke/text color.
     pub sec_primary: String,
-    /// Top-track release pill background color.
+    /// Header release pill background color.
     pub sec_pill_bg: String,
-    /// Right-half background color for the secondary metric badge.
+    /// Secondary metric badge right-segment background color.
     pub sec_badge_bg: String,
-    /// Right-half background color for the release count badge.
+    /// Release count badge right-segment background color.
     pub rel_badge_bg: String,
-    /// Left-half background color for all badges.
+    /// Left-segment background color for all badges.
     pub badge_left_bg: String,
-    /// Left-half text color for all badges.
+    /// Left-segment text color for all badges.
     pub badge_left_fg: String,
-    /// Top stop opacity for the step-area gradient fill.
+    /// Top gradient opacity for the step area fill.
     pub area_top_opacity: &'static str,
-    /// Organization map four-tier heat color: base neutral.
+    /// Organization heatmap tier 0 color: base neutral.
     pub map_base: String,
-    /// Organization map four-tier heat color: medium heat.
+    /// Organization heatmap tier 1 color: medium heat.
     pub map_mid: String,
-    /// Organization map four-tier heat color: high heat.
+    /// Organization heatmap tier 2 color: high heat.
     pub map_high: String,
-    /// Organization map four-tier heat color: peak hotspot.
+    /// Organization heatmap tier 3 color: peak heat.
     pub map_peak: String,
     /// Map region stroke color.
     pub map_stroke: String,
-    /// Hotspot pulse dot color.
+    /// Hotspot pulse node color.
     pub map_node: String,
 }
 
 impl Palette {
-    /// Builds the complete palette for a theme with optional brand color overrides.
+    /// Builds a complete palette for the given theme and optional brand color overrides.
     #[must_use]
     pub fn for_theme(theme: Theme, overrides: &ColorOverrides) -> Self {
         match theme {
             Theme::Dark => {
                 let star_primary = overrides
                     .dark_primary
-                    .clone()
-                    .unwrap_or_else(|| "#f59e0b".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#f59e0b".to_string(), |c| c.as_inner().clone());
                 let star_badge_bg = overrides
                     .dark_primary
-                    .clone()
-                    .unwrap_or_else(|| "#b45309".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#b45309".to_string(), |c| c.as_inner().clone());
                 let sec_primary = overrides
                     .dark_secondary
-                    .clone()
-                    .unwrap_or_else(|| "#3fb950".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#3fb950".to_string(), |c| c.as_inner().clone());
                 let sec_badge_bg = overrides
                     .dark_secondary
-                    .clone()
-                    .unwrap_or_else(|| "#238636".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#238636".to_string(), |c| c.as_inner().clone());
                 Self {
                     bg: "#0d1117".to_string(),
                     panel: "#161b22".to_string(),
@@ -101,20 +101,20 @@ impl Palette {
             Theme::Light => {
                 let star_primary = overrides
                     .light_primary
-                    .clone()
-                    .unwrap_or_else(|| "#d97706".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#d97706".to_string(), |c| c.as_inner().clone());
                 let star_badge_bg = overrides
                     .light_primary
-                    .clone()
-                    .unwrap_or_else(|| "#d97706".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#d97706".to_string(), |c| c.as_inner().clone());
                 let sec_primary = overrides
                     .light_secondary
-                    .clone()
-                    .unwrap_or_else(|| "#2e7d32".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#2e7d32".to_string(), |c| c.as_inner().clone());
                 let sec_badge_bg = overrides
                     .light_secondary
-                    .clone()
-                    .unwrap_or_else(|| "#2e7d32".to_string());
+                    .as_ref()
+                    .map_or_else(|| "#2e7d32".to_string(), |c| c.as_inner().clone());
                 Self {
                     bg: "#ffffff".to_string(),
                     panel: "#f6f8fa".to_string(),
@@ -144,37 +144,37 @@ impl Palette {
     }
 }
 
-/// Localized chart copy strings (natural user-facing labels only, never exposing internal algorithm terms).
+/// Localized chart copy strings (natural user-facing labels without internal technical jargon).
 #[derive(Debug, Clone, Copy)]
 pub struct CopyText {
-    /// Left-segment label for the stars badge.
+    /// Left-segment label for the star badge.
     pub badge_stars: &'static str,
-    /// Left-segment label for the releases badge.
+    /// Left-segment label for the release badge.
     pub badge_releases: &'static str,
-    /// Stars prefix in the minimalist line legend.
+    /// Star label prefix in line legends.
     pub legend_stars: &'static str,
-    /// Releases unit in the minimalist line legend.
+    /// Release unit label in line legends.
     pub legend_releases_unit: &'static str,
-    /// Organization board title suffix.
+    /// Organization overview header subtitle suffix.
     pub org_title_suffix: &'static str,
-    /// Organization left-panel heading.
+    /// Organization left-panel title.
     pub org_left_title: &'static str,
-    /// Organization right-panel heading.
+    /// Organization right-panel title.
     pub org_right_title: &'static str,
     /// Organization repository count unit.
     pub org_repos_unit: &'static str,
-    /// Organization country/region count unit.
+    /// Organization covered regions unit.
     pub org_regions_unit: &'static str,
-    /// Remaining regions label in the bottom summary row.
+    /// Footer label for remaining aggregated regions.
     pub org_other_label: &'static str,
-    /// Fallback notice when no public location data is available.
+    /// Fallback message when no public location data is available.
     pub org_no_geo: &'static str,
-    /// Bottom-right automatic update annotation.
+    /// Bottom-right auto-update caption.
     pub org_updated: &'static str,
 }
 
 impl CopyText {
-    /// Returns the copy table for the requested language.
+    /// Returns the localized copy table for `lang`.
     #[must_use]
     pub const fn for_lang(lang: Lang) -> Self {
         match lang {

@@ -1,4 +1,4 @@
-//! Unified error and result type definitions.
+//! Unified error and result types.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -6,26 +6,26 @@ use std::path::PathBuf;
 /// Unified result alias for `fy-starchart`.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Runtime and parsing errors for `fy-starchart`.
+/// Runtime and parsing error enum for `fy-starchart`.
 #[derive(Debug)]
 pub enum Error {
     /// Local file read/write failure.
     Io {
-        /// Path to the file involved, if available.
+        /// File path associated with the error, if any.
         path: Option<PathBuf>,
         /// Underlying I/O error.
         source: std::io::Error,
     },
-    /// HTTP request or non-success status failure.
+    /// HTTP request or status code failure.
     Http {
-        /// Target endpoint URL or description.
+        /// Target endpoint description.
         url: String,
-        /// Failure details.
+        /// Failure reason.
         message: String,
     },
-    /// JSON deserialization or serialization failure.
+    /// JSON parsing or serialization failure.
     Json {
-        /// Operation context.
+        /// Context description.
         context: String,
         /// Underlying `serde_json` error.
         source: serde_json::Error,
@@ -42,7 +42,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Construct an I/O error annotated with a file path.
+    /// Constructs an I/O error with a file path.
     pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {
             path: Some(path.into()),
@@ -50,7 +50,7 @@ impl Error {
         }
     }
 
-    /// Construct a JSON error annotated with context.
+    /// Constructs a JSON error with context.
     pub(crate) fn json(context: impl Into<String>, source: serde_json::Error) -> Self {
         Self::Json {
             context: context.into(),
@@ -58,7 +58,8 @@ impl Error {
         }
     }
 
-    /// Construct an HTTP error.
+    /// Constructs an HTTP error.
+    #[cfg(feature = "fetch")]
     pub(crate) fn http(url: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Http {
             url: url.into(),
