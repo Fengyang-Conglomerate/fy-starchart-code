@@ -4,6 +4,42 @@
 
 本文件记录 `fy-starchart` 各版本的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] - 2026-12-27
+
+### 破坏性变更
+
+- **公开枚举演进防护**：`Error`、`SecondaryKind`、`HistorySnapshot`、`HeaderStyle`、`ReleaseSource`、`ReleaseDateStrategy`、`Theme`、`Lang`、`MapRegion` 与 `HeatTier` 标注 `#[non_exhaustive]`，支持未来版本平滑扩展变体。
+- **统一 `Error::Toml` 结构**：重构 `Error::Toml` 为 `{ context, source: Box<dyn std::error::Error + Send + Sync> }`，同时承载配置文件与快照文件的 TOML 解析和序列化错误。
+- **收紧仓库标识校验与默认快照路径**：`parse_repo_id` 严格要求 `owner/repo` 格式，不再宽容剥离首尾多余斜杠；CLI 与 Composite Action 默认增量快照路径切换为 `data/history.toml`（组织模式 `data/org-history.toml`），同时保留对显式 `.json` 路径的完整支持与遗留 `.json` 自动无损迁移。
+- **第二轴结构扩展与 `npm` 全 404 显式报错**：`SecondarySeries` 新增可选 `packages: Vec<String>` 字段记录规范化包清单；`fetch_npm_downloads` 在目标包全部时间分段均返回 `404` 时返回 `Err(Error::Http)` 而非静默输出 `0`。
+
+### 新增
+
+- **基于 `fy-refine 0.4` `RationalF64` 的双精度有限浮点 SVG 坐标防护**：升级 `fy-refine` 依赖至 `0.4`，在 `refined` 模块新增 `SvgCoord`（`fy_refine::subset::float::RationalF64`）、`SvgPoint`、安全构造与零分配格式化辅助函数，全面落地至路径生成与 SVG 输出边界，从类型层面消除 `NaN`、`±inf` 与 `-0.0` 污染。
+- **紧凑 TOML 1.0 快照持久化与原子写盘**：支持每点单行内联表数组与 `schema_version = 1` 的紧凑可读 TOML 快照格式；为 `OrgHistory::user_locations` 实现自定义 serde 编解码（TOML 空值写为 `""`，反序列化同时兼容 JSON `null` 与 TOML `""`）；`HistorySnapshot::load` 自动按扩展名与首字符探测格式，`HistorySnapshot::save` 严格按扩展名经同目录临时文件 + `rename` 原子落盘；目标 `.toml` 不存在而同目录存在同名 `.json` 时自动读取旧快照完成无损迁移。
+- **新增路径与标识安全白盒精化谓词**：基于 `fy-refine` 新增 `OrgName`、`PackageName`（支持 `crates.io` / `PyPI` 无作用域包与 `npm` `@scope/pkg`）、`UnscopedPackageName` 与 `FilePrefix`（阻断 `/`、`\`、`..`、NUL、控制字符与前导 `.`），消除反序列化成功路径多余克隆。
+- **可选 Release 日期策略开关**：新增 `ReleaseDateStrategy`（`--release-date earliest|published` 及配置项 `release_date` / Action 输入 `release-date`），默认保持 `earliest` 准确还原补建历史 Release，同时支持 `release-drafter` 仓库显式选用 `published`。
+- **数字格式化十亿（`B`）档位与组织地图自定义色带**：`fmt_num` 新增 `B` 档并按四舍五入边界精准进位；覆写主色时自动生成协调的四阶组织世界地图热力色带与热点高光色。
+
+### 修复
+
+- **采集容错、同源安全与增量合并语义**：
+  - `fetch_stargazers_fallback` 遇 HTTP `403`（含配额耗尽）明确返回 `Err(Error::Http)`，杜绝静默截断并覆写既有快照，同时钳制采样日期不超过 `today` 并确保 `updated_at >= last_date`；
+  - `call_github` 翻页前严格校验目标 URL 与 `github_api_base` 同源（scheme + authority，拒绝 userinfo 伪装），防止携带认证 Token 跨源泄漏；
+  - `cli` 与 `fetch_pypi_downloads` 双向校验 `existing.secondary.kind == SecondaryKind::Pypi` 及包清单一致，杜绝跨源历史数值污染 PyPI 基线，空增量时保留既有基线；
+  - `RepoHistory::merge_with` 对 `SecondaryKind::Custom` 直接以新本地序列整体替换以保证非单调曲线幂等与修正生效，支持显式清空自定义标签，包清单变更时替换而不锁死已移除包的历史高点；
+  - `fetch_org_history` 校验既有快照组织身份一致，将 `/stargazers` 回退与登录名收集合为单遍请求避免双倍配额消耗，并在无 Token 或拉取不完整时保留既有国家分布；
+  - `fetch_star_history_weekly` 统一按迭代递增计数防翻页死循环，`fetch_releases` 与 `fetch_org_public_repos` 增设页数上限；三个包源适配器按规范化等价包名去重；`HttpClient::get_raw` 退避修正为 `1x` 起步并尊重 `Retry-After`；`parse_next_link` 兼容 RFC 8288 无引号与大小写 `rel=next`；CSV 解析保留前置空行确保错误行号准确。
+- **刻度、版本筛选、日期边界与离线地理词典**：
+  - `LinearAxis::nice` 在 `mag == 1.0` 时跳过 `2.5` 候选因子，消除小整数轴小数步长舍入错位；`fmt_num` 修复 `999.5 -> 1k` / `999_950 -> 1M` 等进位边界；
+  - `filter_semver_tags` 全量解析后按 SemVer 分层优先保留最新、最早及主/次版本再截断；`select_releases` 单调维护历史最高稳定版 `max_stable` 避免 LTS 回溯分支误判主版本跃升；
+  - `NaiveDate` 校验年份范围 `0..=9999` 并对 `from_unix_days`/`add_days`/`days_since` 采用饱和与钳制防溢出；
+  - 离线地理词典新增美国两位州码与 ISO2 冲突集上下文消歧（修复 `"Chicago, IL"`、`"Denver, CO"`、`"Indianapolis, IN"`、`"Cupertino, CA"` 等误判），移除不可达死分支，修复裸 `"no"` 误判挪威，补齐主要美国城市及世界地图覆盖国家（含 `GL`、`RO`、`HU`、`GR`、`SK`、`HR`、`RS`、`PK`、`SA`、`PE` 等）。
+- **SVG 排版安全、CLI Fail-Fast 与工程工作流**：
+  - `render_repo`、`render_org` 与 `aggregate_cumulative_series` 入口均规范化排序与同日归并外部输入序列；`render_repo` 截断超长仓库名防撞车/穿框、去重 X 轴年月标签（同月跨度改用 `MM-DD`）与同日重叠刻度线、跳过零长贝塞尔段；`render_org` 过滤零值国家并对 `<1%` 非零占比显示 `<1%`；`escape_xml` 剥离 XML 1.0 非法控制字符；SVG `uid` 混入目标名短哈希防同页多图 ID 冲突；
+  - CLI `repo` / `org` 在发起网络请求前 Fail-Fast 校验快照身份、`--packages`、`--custom-file` 与 `--file-prefix`；`init` 模板切换为通用占位 `owner/repo` 与 `data/history.toml`；
+  - `action.yml` 改用跨平台源码哈希与 OS/glibc ABI 隔离缓存 Key，纯样式 `config` 缺失 `repo`/`org` 且 `target` 留空时回退当前仓库/组织；`star-history.yml` 严格区分 `git ls-remote` 退出码、改用 `http.extraHeader` 避免 Token 落盘并切换 `data/history.toml`；`ci.yml` 补测 `--no-default-features --features fetch`；`release.yml` 编辑既有 Release 时同步 `--prerelease` 标记；修正 `README.md` JSON 示例非法注释。
+
 ## [0.2.0] - 2026-12-27
 
 ### 破坏性变更

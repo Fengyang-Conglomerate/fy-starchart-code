@@ -1,4 +1,4 @@
-//! Zero-dependency Gregorian calendar date engine (`YYYY-MM-DD`), based on Howard Hinnant's deterministic civil date algorithm.
+//! Zero-dependency Gregorian calendar date engine (`YYYY-MM-DD`, supporting `0000-01-01` through `9999-12-31`), based on Howard Hinnant's deterministic civil date algorithm.
 //!
 //! # Examples
 //!
@@ -7,6 +7,7 @@
 //!
 //! let d = NaiveDate::parse_iso_prefix("2026-12-26T08:00:00Z").unwrap();
 //! assert_eq!(d.format_ym(), "2026-12");
+//! assert_eq!(d.format_md(), "12-26");
 //! assert_eq!(d.add_days(6).to_string(), "2027-01-01");
 //! ```
 
@@ -18,7 +19,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Error, Result};
 
-/// Timezone-naive Gregorian calendar date (ISO 8601 `YYYY-MM-DD`).
+/// Minimum supported Gregorian year (lossless round-trip with 4-digit ISO 8601 years).
+pub const MIN_YEAR: i32 = 0;
+/// Maximum supported Gregorian year (lossless round-trip with 4-digit ISO 8601 years).
+pub const MAX_YEAR: i32 = 9999;
+
+/// Signed days since `1970-01-01` corresponding to `0000-01-01`.
+const MIN_UNIX_DAYS: i64 = -719_528;
+/// Signed days since `1970-01-01` corresponding to `9999-12-31`.
+const MAX_UNIX_DAYS: i64 = 2_932_896;
+
+/// Timezone-naive Gregorian calendar date (ISO 8601 `YYYY-MM-DD`, year range `0..=9999`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NaiveDate {
     year: i32,
@@ -27,12 +38,17 @@ pub struct NaiveDate {
 }
 
 impl NaiveDate {
-    /// Constructs and validates a Gregorian calendar date.
+    /// Constructs and validates a Gregorian calendar date (year restricted to `0..=9999`).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `month` is outside `1..=12` or `day` exceeds the number of days in that month.
+    /// Returns [`Error::InvalidInput`] if `year` is outside `0..=9999`, `month` is outside `1..=12`, or `day` exceeds the number of days in that month.
     pub fn from_ymd(year: i32, month: u8, day: u8) -> Result<Self> {
+        if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
+            return Err(Error::InvalidInput(format!(
+                "year {year} out of supported range {MIN_YEAR}..={MAX_YEAR}"
+            )));
+        }
         if !(1..=12).contains(&month) {
             return Err(Error::InvalidInput(format!(
                 "invalid month {month} in date {year:04}-{month:02}-{day:02}"
@@ -56,18 +72,20 @@ impl NaiveDate {
         Self::from_unix_timestamp(secs)
     }
 
-    /// Converts a Unix timestamp in seconds (UTC) to a calendar date.
+    /// Converts a Unix timestamp in seconds (UTC) to a calendar date (saturates to `0000-01-01..=9999-12-31` without overflowing).
     #[must_use]
     pub fn from_unix_timestamp(secs: i64) -> Self {
         let days = secs.div_euclid(86_400);
         Self::from_unix_days(days)
     }
 
-    /// Converts signed days since `1970-01-01` to a calendar date.
+    /// Converts signed days since `1970-01-01` to a calendar date (clamped to `0000-01-01..=9999-12-31`).
     #[must_use]
     pub fn from_unix_days(z: i64) -> Self {
-        // Howard Hinnant's civil_from_days algorithm: pure integer, exact, works across any Gregorian year
-        let z = z + 719_468;
+        // Clamp to the day range of 0000-01-01..=9999-12-31 so subsequent integer civil-date arithmetic never overflows
+        let clamped = z.clamp(MIN_UNIX_DAYS, MAX_UNIX_DAYS);
+        // Howard Hinnant's civil_from_days algorithm: pure integer, exact
+        let z = clamped + 719_468;
         let era = z.div_euclid(146_097);
         let doe = z - era * 146_097; // [0, 146096]
         let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
@@ -98,16 +116,16 @@ impl NaiveDate {
         era * 146_097 + doe - 719_468
     }
 
-    /// Shifts this date by `delta` days (positive moves forward, negative moves backward).
+    /// Shifts this date by `delta` days (positive moves forward, negative moves backward; saturates to avoid overflow).
     #[must_use]
     pub fn add_days(self, delta: i64) -> Self {
-        Self::from_unix_days(self.to_unix_days() + delta)
+        Self::from_unix_days(self.to_unix_days().saturating_add(delta))
     }
 
     /// Returns the signed day difference (`self - other`).
     #[must_use]
     pub const fn days_since(self, other: Self) -> i64 {
-        self.to_unix_days() - other.to_unix_days()
+        self.to_unix_days().saturating_sub(other.to_unix_days())
     }
 
     /// Extracts a date from an ISO 8601 date or timestamp prefix (e.g. `2026-12-26` or `2026-12-26T08:00:00Z`).
@@ -140,7 +158,13 @@ impl NaiveDate {
         format!("{:04}-{:02}", self.year, self.month)
     }
 
-    /// Returns the calendar year.
+    /// Formats this date as a short-span X-axis month-day label (`MM-DD`).
+    #[must_use]
+    pub fn format_md(self) -> String {
+        format!("{:02}-{:02}", self.month, self.day)
+    }
+
+    /// Returns the calendar year (`0..=9999`).
     #[must_use]
     pub const fn year(self) -> i32 {
         self.year

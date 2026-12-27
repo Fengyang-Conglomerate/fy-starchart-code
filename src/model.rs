@@ -1,14 +1,21 @@
-//! Core data models for time series, releases, geographic distribution, and incremental history snapshots.
+//! Core data models for time series, releases, geographic distribution, and incremental history snapshots (supporting both compact TOML 1.0 and JSON).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::date::NaiveDate;
 use crate::error::{Error, Result};
 use crate::layout::release::sort_releases;
 use crate::refined::{CountryCode, deserialize_country_code, parse_country_code};
+
+/// Current TOML snapshot schema version.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
 /// Single daily cumulative metric sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +24,27 @@ pub struct DailyPoint {
     pub date: NaiveDate,
     /// Cumulative value as of `date`.
     pub value: u64,
+}
+
+/// Normalizes an external time series into strictly ascending unique dates (retaining the larger value on duplicate dates).
+///
+/// Returns a direct clone without reordering when the input is already strictly ascending by date.
+#[must_use]
+pub fn normalize_daily_series(points: &[DailyPoint]) -> Vec<DailyPoint> {
+    if points.windows(2).all(|w| w[0].date < w[1].date) {
+        return points.to_vec();
+    }
+    let mut ordered: BTreeMap<NaiveDate, u64> = BTreeMap::new();
+    for p in points {
+        ordered
+            .entry(p.date)
+            .and_modify(|v| *v = (*v).max(p.value))
+            .or_insert(p.value);
+    }
+    ordered
+        .into_iter()
+        .map(|(date, value)| DailyPoint { date, value })
+        .collect()
 }
 
 /// Repository release event.
@@ -32,6 +60,7 @@ pub struct ReleaseEvent {
 }
 
 /// Secondary metric axis data provider.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecondaryKind {
@@ -49,6 +78,17 @@ pub enum SecondaryKind {
 }
 
 impl SecondaryKind {
+    /// Returns the serialized identifier (`kebab-case`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Crates => "crates",
+            Self::Npm => "npm",
+            Self::Pypi => "pypi",
+            Self::Custom => "custom",
+        }
+    }
     /// Returns the default English badge label.
     #[must_use]
     pub const fn default_label_en(self) -> &'static str {
@@ -85,6 +125,9 @@ pub struct SecondarySeries {
     /// Optional custom Chinese label (falls back to the `kind` default when empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_zh: Option<String>,
+    /// Normalized package names associated with this series (used to detect package list changes so removed packages do not lock historical peaks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
     /// Cumulative data points sorted by ascending date.
     pub points: Vec<DailyPoint>,
 }
@@ -135,7 +178,7 @@ impl SecondarySeries {
     }
 }
 
-/// Full single-repository history snapshot (persisted to `data/history.json`).
+/// Full single-repository history snapshot (persisted to `data/history.toml` or `data/history.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoHistory {
     /// Repository full name (`owner/repo`).
@@ -164,7 +207,9 @@ impl RepoHistory {
     /// - Returns [`Error::InvalidInput`] if repository names differ (case-insensitive), preventing accidental merges across mismatched snapshot files;
     /// - Preserves archived star points earlier than `incoming.stars`'s first date and treats `incoming.stars` as authoritative for the overlapping window;
     /// - Replaces releases with the freshly fetched authoritative set sorted by date and numeric `SemVer` order;
-    /// - Incrementally merges matching secondary providers (retaining points outside rolling API windows), replaces on provider change, and clears on explicit `None`.
+    /// - For `SecondaryKind::Custom`, replaces the series wholesale with the authoritative local file (preserving non-monotonic curves and edits);
+    ///   for registry providers with unchanged kind and package list, merges incrementally; replaces when the package list or provider changes, and clears on `None`;
+    ///   custom `label_en`/`label_zh` always follow the incoming config so clearing them reverts to defaults.
     ///
     /// # Errors
     ///
@@ -213,16 +258,27 @@ impl RepoHistory {
         sort_releases(&mut incoming.releases);
         self.releases = incoming.releases;
 
-        // Secondary axis: incrementally merge matching kinds to retain earlier history; replace on provider change; clear on explicit None
+        // Secondary axis:
+        // - Custom local files are full authoritative sources, replaced wholesale to support non-monotonic curves, corrections, and deletions;
+        // - Same-kind registry series merge incrementally when the package list is unchanged to retain history outside rolling windows, and replace when the package list changes;
+        // - Provider changes or explicit None replace directly.
         match (&mut self.secondary, incoming.secondary) {
-            (Some(existing), Some(new_sec)) if existing.kind == new_sec.kind => {
-                if new_sec.label_en.is_some() {
+            (Some(existing), Some(new_sec))
+                if existing.kind == new_sec.kind && existing.kind != SecondaryKind::Custom =>
+            {
+                let packages_changed = !existing.packages.is_empty()
+                    && !new_sec.packages.is_empty()
+                    && existing.packages != new_sec.packages;
+                if packages_changed {
+                    self.secondary = Some(new_sec);
+                } else {
                     existing.label_en = new_sec.label_en;
-                }
-                if new_sec.label_zh.is_some() {
                     existing.label_zh = new_sec.label_zh;
+                    if !new_sec.packages.is_empty() {
+                        existing.packages = new_sec.packages;
+                    }
+                    existing.merge_cumulative(&new_sec.points);
                 }
-                existing.merge_cumulative(&new_sec.points);
             }
             (_, new_sec) => {
                 self.secondary = new_sec;
@@ -249,6 +305,33 @@ impl CountryStat {
     }
 }
 
+fn serialize_user_locations<S>(
+    map: &BTreeMap<String, Option<String>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut ser_map = serializer.serialize_map(Some(map.len()))?;
+    for (k, v) in map {
+        ser_map.serialize_entry(k, v.as_deref().unwrap_or(""))?;
+    }
+    ser_map.end()
+}
+
+fn deserialize_user_locations<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, Option<String>>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (k, v.filter(|s| !s.trim().is_empty())))
+        .collect())
+}
+
 /// Full history snapshot for the organization overview dual-panel board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgHistory {
@@ -264,7 +347,14 @@ pub struct OrgHistory {
     #[serde(default)]
     pub countries: Vec<CountryStat>,
     /// Cached `login -> raw location` map to avoid re-fetching unchanged user profiles daily.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ///
+    /// Serializes `None` as `""` for full TOML 1.0 compatibility; deserializes both JSON `null` and TOML `""`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "serialize_user_locations",
+        deserialize_with = "deserialize_user_locations"
+    )]
     pub user_locations: BTreeMap<String, Option<String>>,
 }
 
@@ -282,7 +372,8 @@ impl OrgHistory {
     }
 }
 
-/// Unified persistent snapshot container supporting both repository and organization JSON schemas.
+/// Unified persistent snapshot container supporting repository and organization schemas in compact TOML 1.0 or JSON format.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "schema", rename_all = "kebab-case")]
 pub enum HistorySnapshot {
@@ -292,34 +383,266 @@ pub enum HistorySnapshot {
     Org(OrgHistory),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotFormat {
+    Toml,
+    Json,
+}
+
+fn format_from_extension(path: &Path) -> Option<SnapshotFormat> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("toml") {
+        Some(SnapshotFormat::Toml)
+    } else if ext.eq_ignore_ascii_case("json") {
+        Some(SnapshotFormat::Json)
+    } else {
+        None
+    }
+}
+
 impl HistorySnapshot {
-    /// Loads a snapshot from a JSON file.
+    /// Loads a snapshot from a TOML or JSON file (detects format by `.toml`/`.json` extension, falling back to leading `{` for unknown extensions).
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if reading the file or deserializing JSON fails.
+    /// Returns [`Error`] if reading the file or deserializing TOML/JSON fails.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        serde_json::from_str(&text)
-            .map_err(|e| Error::json(format!("reading snapshot {}", path.display()), e))
+        let raw = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let fmt = format_from_extension(path).unwrap_or_else(|| {
+            if text.trim_start().starts_with('{') {
+                SnapshotFormat::Json
+            } else {
+                SnapshotFormat::Toml
+            }
+        });
+        match fmt {
+            SnapshotFormat::Json => serde_json::from_str(text)
+                .map_err(|e| Error::json(format!("reading snapshot {}", path.display()), e)),
+            SnapshotFormat::Toml => toml::from_str(text)
+                .map_err(|e| Error::toml_de(format!("reading snapshot {}", path.display()), e)),
+        }
     }
 
-    /// Writes the snapshot as pretty-printed JSON (creating parent directories automatically).
+    /// Atomically writes the snapshot according to the target file extension (`.toml` or `.json`) via a same-directory temp file + `rename` (creating parent directories automatically).
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if directory creation, JSON serialization, or file writing fails.
+    /// Returns [`Error`] if the extension is not `.toml`/`.json`, serialization fails, or atomic persistence fails.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        let mut json = serde_json::to_string_pretty(self)
-            .map_err(|e| Error::json(format!("serializing snapshot {}", path.display()), e))?;
-        json.push('\n');
-        std::fs::write(path, json).map_err(|e| Error::io(path, e))
+        let fmt = format_from_extension(path).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "unsupported snapshot extension for {} (expected .toml or .json)",
+                path.display()
+            ))
+        })?;
+        let content = match fmt {
+            SnapshotFormat::Json => {
+                let mut json = serde_json::to_string_pretty(self).map_err(|e| {
+                    Error::json(format!("serializing snapshot {}", path.display()), e)
+                })?;
+                json.push('\n');
+                json
+            }
+            SnapshotFormat::Toml => self.to_toml_string()?,
+        };
+        write_file_atomic(path, content.as_bytes())
     }
+
+    /// Serializes the snapshot to compact, human-readable standard TOML 1.0 text.
+    ///
+    /// Places top-level scalars (`schema`, `schema_version = 1`, `repo`/`org`, `updated_at`, `repo_count`) first and emits series/release/country arrays as single-line inline tables for clean line-by-line `git diff` and lossless `toml::from_str` round-tripping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if any numeric value exceeds TOML 1.0 signed 64-bit integer bounds.
+    pub fn to_toml_string(&self) -> Result<String> {
+        let mut out = String::with_capacity(2048);
+        match self {
+            Self::Repo(repo) => write_repo_toml(&mut out, repo)?,
+            Self::Org(org) => write_org_toml(&mut out, org)?,
+        }
+        Ok(out)
+    }
+
+    /// Parses a snapshot from TOML 1.0 text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Toml`] if TOML parsing fails or fields violate snapshot constraints.
+    pub fn from_toml_str(input: &str) -> Result<Self> {
+        let text = input.strip_prefix('\u{feff}').unwrap_or(input);
+        toml::from_str(text).map_err(|e| Error::toml_de("parsing snapshot TOML", e))
+    }
+}
+
+fn check_toml_u64(field: &str, value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        Error::InvalidInput(format!(
+            "TOML integer overflow for {field}: {value} exceeds i64::MAX"
+        ))
+    })
+}
+
+fn fmt_toml_str(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+fn fmt_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        key.to_string()
+    } else {
+        fmt_toml_str(key)
+    }
+}
+
+fn write_daily_points_toml(out: &mut String, field: &str, points: &[DailyPoint]) -> Result<()> {
+    if points.is_empty() {
+        let _ = writeln!(out, "{field} = []");
+        return Ok(());
+    }
+    let _ = writeln!(out, "{field} = [");
+    for p in points {
+        let val = check_toml_u64(field, p.value)?;
+        let _ = writeln!(out, "  {{ date = \"{}\", value = {val} }},", p.date);
+    }
+    let _ = writeln!(out, "]");
+    Ok(())
+}
+
+fn write_repo_toml(out: &mut String, repo: &RepoHistory) -> Result<()> {
+    let _ = writeln!(out, "schema = \"repo\"");
+    let _ = writeln!(out, "schema_version = {SNAPSHOT_SCHEMA_VERSION}");
+    let _ = writeln!(out, "repo = {}", fmt_toml_str(&repo.repo));
+    let _ = writeln!(out, "updated_at = \"{}\"", repo.updated_at);
+    out.push('\n');
+
+    write_daily_points_toml(out, "stars", &repo.stars)?;
+    out.push('\n');
+
+    if repo.releases.is_empty() {
+        let _ = writeln!(out, "releases = []");
+    } else {
+        let _ = writeln!(out, "releases = [");
+        for rel in &repo.releases {
+            let _ = writeln!(
+                out,
+                "  {{ tag = {}, date = \"{}\", prerelease = {} }},",
+                fmt_toml_str(&rel.tag),
+                rel.date,
+                rel.prerelease
+            );
+        }
+        let _ = writeln!(out, "]");
+    }
+
+    if let Some(sec) = &repo.secondary {
+        out.push('\n');
+        let _ = writeln!(out, "[secondary]");
+        let _ = writeln!(out, "kind = \"{}\"", sec.kind.as_str());
+        if !sec.packages.is_empty() {
+            let pkgs: Vec<String> = sec.packages.iter().map(|p| fmt_toml_str(p)).collect();
+            let _ = writeln!(out, "packages = [{}]", pkgs.join(", "));
+        }
+        if let Some(en) = &sec.label_en {
+            let _ = writeln!(out, "label_en = {}", fmt_toml_str(en));
+        }
+        if let Some(zh) = &sec.label_zh {
+            let _ = writeln!(out, "label_zh = {}", fmt_toml_str(zh));
+        }
+        write_daily_points_toml(out, "points", &sec.points)?;
+    }
+
+    Ok(())
+}
+
+fn write_org_toml(out: &mut String, org: &OrgHistory) -> Result<()> {
+    let repo_count = i64::try_from(org.repo_count).map_err(|_| {
+        Error::InvalidInput(format!(
+            "TOML integer overflow for repo_count: {} exceeds i64::MAX",
+            org.repo_count
+        ))
+    })?;
+    let _ = writeln!(out, "schema = \"org\"");
+    let _ = writeln!(out, "schema_version = {SNAPSHOT_SCHEMA_VERSION}");
+    let _ = writeln!(out, "org = {}", fmt_toml_str(&org.org));
+    let _ = writeln!(out, "updated_at = \"{}\"", org.updated_at);
+    let _ = writeln!(out, "repo_count = {repo_count}");
+    out.push('\n');
+
+    write_daily_points_toml(out, "stars", &org.stars)?;
+    out.push('\n');
+
+    if org.countries.is_empty() {
+        let _ = writeln!(out, "countries = []");
+    } else {
+        let _ = writeln!(out, "countries = [");
+        for c in &org.countries {
+            let cnt = check_toml_u64("countries.count", c.count)?;
+            let _ = writeln!(out, "  {{ code = \"{}\", count = {cnt} }},", c.code);
+        }
+        let _ = writeln!(out, "]");
+    }
+
+    if !org.user_locations.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "[user_locations]");
+        for (login, loc) in &org.user_locations {
+            let _ = writeln!(
+                out,
+                "{} = {}",
+                fmt_toml_key(login),
+                fmt_toml_str(loc.as_deref().unwrap_or(""))
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::io(&tmp_path, err));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::io(path, err));
+    }
+    Ok(())
 }
 
 /// Builds an 80-release sample repository dataset for offline demos and visual verification.
@@ -384,6 +707,11 @@ pub fn sample_repo_history(with_crates: bool) -> RepoHistory {
         kind: SecondaryKind::Crates,
         label_en: None,
         label_zh: None,
+        packages: vec![
+            "fy-refine".to_string(),
+            "fy-refine-core".to_string(),
+            "fy-refine-macro".to_string(),
+        ],
         points: dl_vals
             .iter()
             .enumerate()

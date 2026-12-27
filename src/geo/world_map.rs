@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use crate::model::CountryStat;
 
 /// Geographic heat region identifier on the simplified world map.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MapRegion {
     /// North America (United States, Canada, Mexico, etc.).
@@ -33,6 +34,7 @@ pub enum MapRegion {
 }
 
 /// Four-tier shading level for the heatmap.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HeatTier {
     /// Zero or very low share (base neutral fill).

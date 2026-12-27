@@ -1,4 +1,4 @@
-//! Dual-panel organization overview SVG renderer (fixed `740 x 320`): header KPI chips, left cumulative star step area with milestones, and right offline vector world heatmap with top-country bars.
+//! Dual-panel organization overview SVG renderer (fixed `740 × 320`): header KPI chips + left cumulative star step-area chart with milestones + right offline vector world heatmap and top-country share bars.
 
 use std::fmt::Write as _;
 
@@ -7,17 +7,22 @@ use crate::date::NaiveDate;
 use crate::geo::world_map::{HeatTier, WORLD_SHAPES, compute_region_heat};
 use crate::layout::milestone::place_milestones;
 use crate::layout::nice::{LinearAxis, fmt_commas, fmt_num};
-use crate::layout::text::{MONO_FONT_STACK, escape_xml, estimate_text_width};
-use crate::model::{CountryStat, DailyPoint, OrgHistory};
-use crate::refined::{NonEmptyPoints, last_point};
+use crate::layout::text::{MONO_FONT_STACK, escape_xml, estimate_text_width, truncate_to_width};
+use crate::model::{CountryStat, DailyPoint, OrgHistory, normalize_daily_series};
+use crate::refined::{
+    NonEmptyPoints, SvgPoint, fmt_svg_coord, fmt_svg_coord_int, last_point, svg_coord,
+};
 use crate::render::RenderOptions;
 use crate::render::css::org_animation_style;
-use crate::render::repo::{build_step_path, compute_date_bounds, map_series_to_points};
+use crate::render::repo::{
+    build_step_path, compute_date_bounds, compute_x_axis_labels, map_series_to_points,
+    short_target_hash,
+};
 use crate::render::theme::{CopyText, Palette};
 
-/// Width of the dual-panel organization overview canvas.
+/// Organization dual-panel board canvas width.
 pub const ORG_CANVAS_W: f64 = 740.0;
-/// Height of the dual-panel organization overview canvas.
+/// Organization dual-panel board canvas height.
 pub const ORG_CANVAS_H: f64 = 320.0;
 
 const LEFT_X0: f64 = 54.0;
@@ -25,7 +30,7 @@ const LEFT_Y0: f64 = 94.0;
 const LEFT_PLOT_W: f64 = 276.0;
 const LEFT_PLOT_H: f64 = 164.0;
 
-/// Renders the dual-panel organization overview SVG string.
+/// Renders a dual-panel organization overview SVG string.
 #[must_use]
 pub fn render_org_svg(
     history: &OrgHistory,
@@ -35,15 +40,21 @@ pub fn render_org_svg(
 ) -> String {
     let pal = Palette::for_theme(theme, &options.colors);
     let copy = CopyText::for_lang(lang);
-    let uid = format!("org-{}-{}", theme.file_slug(), lang.file_slug());
+    let uid = format!(
+        "org-{}-{}-{}",
+        theme.file_slug(),
+        lang.file_slug(),
+        short_target_hash(&history.org)
+    );
 
+    // Normalize input to strictly ascending unique dates to guard against unsorted or duplicate entries
     let stars: Vec<DailyPoint> = if history.stars.is_empty() {
         vec![DailyPoint {
             date: history.updated_at,
             value: 0,
         }]
     } else {
-        history.stars.clone()
+        normalize_daily_series(&history.stars)
     };
     let Ok(stars_ref) = NonEmptyPoints::try_from_ref(&stars) else {
         return String::new();
@@ -97,15 +108,16 @@ pub fn render_org_svg(
         &pal,
     );
 
-    // Center divider
+    // Center vertical divider
     let _ = write!(
         svg,
         r#"<line x1="354" y1="64" x2="354" y2="300" stroke="{}"/>"#,
         pal.border
     );
 
-    // Sort countries stably by descending count to defend against unsorted caller input.
-    let mut sorted_countries: Vec<&CountryStat> = history.countries.iter().collect();
+    // Filter out zero-count entries and sort stably by descending count so zero countries never draw fake bars
+    let mut sorted_countries: Vec<&CountryStat> =
+        history.countries.iter().filter(|c| c.count > 0).collect();
     sorted_countries.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
@@ -160,8 +172,6 @@ fn prepare_org_header(
     let max_title_w = (x_stars - 22.0 - 12.0).max(80.0);
     let title_text = if estimate_text_width(&title_full, 14.0) <= max_title_w {
         title_full
-    } else if estimate_text_width(&history.org, 14.0) <= max_title_w {
-        history.org.clone()
     } else {
         truncate_to_width(&history.org, 14.0, max_title_w)
     };
@@ -192,27 +202,6 @@ fn prepare_org_header(
     (title_text, chips)
 }
 
-fn truncate_to_width(text: &str, font_size: f64, max_w: f64) -> String {
-    let ellipsis_w = estimate_text_width("…", font_size);
-    let budget = (max_w - ellipsis_w).max(font_size);
-    let mut out = String::new();
-    let mut used = 0.0_f64;
-    for ch in text.chars() {
-        let ch_w = if (ch as u32) > 0x2E80 || ch == '★' {
-            font_size
-        } else {
-            font_size * 0.60
-        };
-        if used + ch_w > budget {
-            break;
-        }
-        out.push(ch);
-        used += ch_w;
-    }
-    out.push('…');
-    out
-}
-
 fn render_org_header(
     svg: &mut String,
     title_text: &str,
@@ -233,14 +222,17 @@ fn render_org_header(
         } else {
             format!(r#" class="fy-pop" style="--delay:{delay:.2}s""#)
         };
+        let cx = svg_coord(chip.x);
+        let cw = svg_coord(chip.w);
+        let mid_x = svg_coord(chip.x + chip.w / 2.0);
         let _ = write!(
             svg,
-            r#"<g{pop_attr}><rect x="{:.1}" y="16" width="{:.1}" height="26" rx="7" fill="{}" stroke="{}"/><text x="{:.1}" y="33" text-anchor="middle" fill="{}" font-size="12" font-weight="{}">{}</text></g>"#,
-            chip.x,
-            chip.w,
+            r#"<g{pop_attr}><rect x="{}" y="16" width="{}" height="26" rx="7" fill="{}" stroke="{}"/><text x="{}" y="33" text-anchor="middle" fill="{}" font-size="12" font-weight="{}">{}</text></g>"#,
+            fmt_svg_coord(cx),
+            fmt_svg_coord(cw),
             pal.panel,
             pal.border,
-            chip.x + chip.w / 2.0,
+            fmt_svg_coord(mid_x),
             chip.color,
             chip.weight,
             escape_xml(&chip.text)
@@ -258,7 +250,7 @@ fn render_org_star_panel(
     svg: &mut String,
     uid: &str,
     axis: &LinearAxis,
-    pts: &[(f64, f64, u64)],
+    pts: &[(SvgPoint, u64)],
     min_date: NaiveDate,
     max_date: NaiveDate,
     no_animate: bool,
@@ -266,28 +258,36 @@ fn render_org_star_panel(
     pal: &Palette,
 ) {
     let (step_d, path_len) = build_step_path(pts);
-    let dash_len = (path_len * 1.10).ceil().max(120.0);
-    let first_x = pts.first().map_or(LEFT_X0, |p| p.0);
-    let last_pt = pts
-        .last()
-        .copied()
-        .unwrap_or((LEFT_X0 + LEFT_PLOT_W, LEFT_Y0 + LEFT_PLOT_H, 0));
+    let dash_len = svg_coord((path_len * 1.10).ceil().max(120.0));
+    let first_x = pts.first().map_or_else(|| svg_coord(LEFT_X0), |p| p.0.x);
+    let last_pt = pts.last().copied().unwrap_or((
+        SvgPoint::new(LEFT_X0 + LEFT_PLOT_W, LEFT_Y0 + LEFT_PLOT_H),
+        0,
+    ));
+    let plot_bottom = svg_coord(LEFT_Y0 + LEFT_PLOT_H);
     let area_d = format!(
-        "{step_d} L {:.1} {:.1} L {:.1} {:.1} Z",
-        last_pt.0,
-        LEFT_Y0 + LEFT_PLOT_H,
-        first_x,
-        LEFT_Y0 + LEFT_PLOT_H
+        "{step_d} L {} {} L {} {} Z",
+        fmt_svg_coord(last_pt.0.x),
+        fmt_svg_coord(plot_bottom),
+        fmt_svg_coord(first_x),
+        fmt_svg_coord(plot_bottom)
     );
-    let milestones = place_milestones(pts, LEFT_X0, LEFT_Y0, LEFT_PLOT_W, LEFT_PLOT_H);
+    let raw_pts: Vec<(f64, f64, u64)> = pts
+        .iter()
+        .map(|&(pt, v)| (pt.x_f64(), pt.y_f64(), v))
+        .collect();
+    let milestones = place_milestones(&raw_pts, LEFT_X0, LEFT_Y0, LEFT_PLOT_W, LEFT_PLOT_H);
 
     let _ = write!(
         svg,
         r#"<text x="22" y="76" fill="{}" font-size="12" font-weight="600">{}</text>"#,
         pal.sub, copy.org_left_title
     );
+    let x_end = svg_coord(LEFT_X0 + LEFT_PLOT_W);
+    let x_lbl = svg_coord(LEFT_X0 - 8.0);
     for (idx, &tick_val) in axis.ticks.iter().enumerate() {
-        let y = axis.map_y(tick_val, LEFT_Y0, LEFT_PLOT_H);
+        let y = svg_coord(axis.map_y(tick_val, LEFT_Y0, LEFT_PLOT_H));
+        let y_lbl = svg_coord(*y.as_base() + 4.0);
         let dash = if idx == 0 {
             ""
         } else {
@@ -295,11 +295,13 @@ fn render_org_star_panel(
         };
         let _ = write!(
             svg,
-            r#"<line x1="{LEFT_X0:.0}" y1="{y:.1}" x2="{:.0}" y2="{y:.1}" stroke="{}"{dash} opacity="0.65"/><text x="{:.0}" y="{:.1}" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
-            LEFT_X0 + LEFT_PLOT_W,
+            r#"<line x1="{LEFT_X0:.0}" y1="{}" x2="{}" y2="{}" stroke="{}"{dash} opacity="0.65"/><text x="{}" y="{}" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
+            fmt_svg_coord(y),
+            fmt_svg_coord_int(x_end),
+            fmt_svg_coord(y),
             pal.border,
-            LEFT_X0 - 8.0,
-            y + 4.0,
+            fmt_svg_coord_int(x_lbl),
+            fmt_svg_coord(y_lbl),
             pal.sub,
             fmt_num(tick_val)
         );
@@ -313,7 +315,10 @@ fn render_org_star_panel(
     let line_attr = if no_animate {
         String::new()
     } else {
-        format!(r#" class="fy-draw" style="--dash-len:{dash_len:.0};--delay:0.05s""#)
+        format!(
+            r#" class="fy-draw" style="--dash-len:{};--delay:0.05s""#,
+            fmt_svg_coord_int(dash_len)
+        )
     };
     let _ = write!(
         svg,
@@ -328,14 +333,21 @@ fn render_org_star_panel(
 fn render_org_star_milestones(
     svg: &mut String,
     milestones: &[crate::layout::milestone::PlacedMilestone],
-    last_pt: (f64, f64, u64),
+    last_pt: (SvgPoint, u64),
     no_animate: bool,
     pal: &Palette,
 ) {
     for (idx, m) in milestones.iter().enumerate() {
         let delay = 0.85 + (idx as f64) * 0.22;
-        let cx = m.bx + m.width / 2.0;
-        let line_y2 = if m.by > m.y { m.by } else { m.by + m.height };
+        let mx = svg_coord(m.x);
+        let my = svg_coord(m.y);
+        let bx = svg_coord(m.bx);
+        let by = svg_coord(m.by);
+        let mw = svg_coord(m.width);
+        let mh = svg_coord(m.height);
+        let cx = svg_coord(m.bx + m.width / 2.0);
+        let line_y2 = svg_coord(if m.by > m.y { m.by } else { m.by + m.height });
+        let text_y = svg_coord(m.by + 14.0);
         let pop_attr = if no_animate {
             String::new()
         } else {
@@ -343,21 +355,24 @@ fn render_org_star_milestones(
         };
         let _ = write!(
             svg,
-            r#"<g{pop_attr}><line x1="{:.1}" y1="{:.1}" x2="{cx:.1}" y2="{line_y2:.1}" stroke="{}" stroke-dasharray="2 2"/><circle cx="{:.1}" cy="{:.1}" r="4.2" fill="{}" stroke="{}" stroke-width="2.2"/><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.0}" rx="10" fill="{}" stroke="{}"/><text x="{cx:.1}" y="{:.1}" text-anchor="middle" fill="{}" font-size="12" font-weight="600">{}</text></g>"#,
-            m.x,
-            m.y,
+            r#"<g{pop_attr}><line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}" stroke-dasharray="2 2"/><circle cx="{}" cy="{}" r="4.2" fill="{}" stroke="{}" stroke-width="2.2"/><rect x="{}" y="{}" width="{}" height="{}" rx="10" fill="{}" stroke="{}"/><text x="{}" y="{}" text-anchor="middle" fill="{}" font-size="12" font-weight="600">{}</text></g>"#,
+            fmt_svg_coord(mx),
+            fmt_svg_coord(my),
+            fmt_svg_coord(cx),
+            fmt_svg_coord(line_y2),
             pal.star_primary,
-            m.x,
-            m.y,
+            fmt_svg_coord(mx),
+            fmt_svg_coord(my),
             pal.bg,
             pal.star_primary,
-            m.bx,
-            m.by,
-            m.width,
-            m.height,
+            fmt_svg_coord(bx),
+            fmt_svg_coord(by),
+            fmt_svg_coord(mw),
+            fmt_svg_coord_int(mh),
             pal.star_pill_bg,
             pal.star_primary,
-            m.by + 14.0,
+            fmt_svg_coord(cx),
+            fmt_svg_coord(text_y),
             pal.star_primary,
             escape_xml(&m.label)
         );
@@ -366,14 +381,18 @@ fn render_org_star_milestones(
     if !no_animate {
         let _ = write!(
             svg,
-            r#"<circle cx="{:.1}" cy="{:.1}" r="6" fill="{}" class="fy-pulse" style="--delay:1.4s"/>"#,
-            last_pt.0, last_pt.1, pal.star_primary
+            r#"<circle cx="{}" cy="{}" r="6" fill="{}" class="fy-pulse" style="--delay:1.4s"/>"#,
+            fmt_svg_coord(last_pt.0.x),
+            fmt_svg_coord(last_pt.0.y),
+            pal.star_primary
         );
     }
     let _ = write!(
         svg,
-        r#"<circle cx="{:.1}" cy="{:.1}" r="4" fill="{}"/>"#,
-        last_pt.0, last_pt.1, pal.star_primary
+        r#"<circle cx="{}" cy="{}" r="4" fill="{}"/>"#,
+        fmt_svg_coord(last_pt.0.x),
+        fmt_svg_coord(last_pt.0.y),
+        pal.star_primary
     );
 }
 
@@ -383,29 +402,26 @@ fn render_org_star_dates(
     max_date: NaiveDate,
     pal: &Palette,
 ) {
-    let center_date = min_date.add_days(max_date.days_since(min_date) / 2);
+    let (left_lbl, center_lbl, right_lbl) = compute_x_axis_labels(min_date, max_date);
     let _ = write!(
         svg,
-        r#"<text x="{LEFT_X0:.0}" y="284" fill="{}" font-size="12">{}</text>"#,
-        pal.sub,
-        min_date.format_ym()
+        r#"<text x="{LEFT_X0:.0}" y="284" fill="{}" font-size="12">{left_lbl}</text>"#,
+        pal.sub
     );
-    if max_date.days_since(min_date) >= 45 {
+    if let Some(center) = center_lbl {
         let _ = write!(
             svg,
-            r#"<text x="{:.0}" y="284" text-anchor="middle" fill="{}" font-size="12">{}</text>"#,
-            LEFT_X0 + LEFT_PLOT_W / 2.0,
-            pal.sub,
-            center_date.format_ym()
+            r#"<text x="{}" y="284" text-anchor="middle" fill="{}" font-size="12">{center}</text>"#,
+            fmt_svg_coord_int(svg_coord(LEFT_X0 + LEFT_PLOT_W / 2.0)),
+            pal.sub
         );
     }
-    if max_date != min_date {
+    if let Some(right) = right_lbl {
         let _ = write!(
             svg,
-            r#"<text x="{:.0}" y="284" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
-            LEFT_X0 + LEFT_PLOT_W,
-            pal.sub,
-            max_date.format_ym()
+            r#"<text x="{}" y="284" text-anchor="end" fill="{}" font-size="12">{right}</text>"#,
+            fmt_svg_coord_int(svg_coord(LEFT_X0 + LEFT_PLOT_W)),
+            pal.sub
         );
     }
 }
@@ -459,14 +475,17 @@ fn render_org_map_panel(
     }
 
     for (idx, spot) in region_heat.hotspots.iter().enumerate() {
-        let (hx, hy) = (spot.cx, spot.cy);
-        let pulse_r = 6.0 - (idx as f64) * 0.5;
+        let hpt = SvgPoint::new(spot.cx, spot.cy);
+        let pulse_r = svg_coord(6.0 - (idx as f64) * 0.5);
         let dot_r = 2.6 - (idx as f64) * 0.25;
         let pulse_delay = 1.3 + (idx as f64) * 0.3;
         if !no_animate {
             let _ = write!(
                 svg,
-                r#"<circle cx="{hx:.1}" cy="{hy:.1}" r="{pulse_r:.1}" fill="{}" class="fy-pulse" style="--delay:{pulse_delay:.1}s"/>"#,
+                r#"<circle cx="{}" cy="{}" r="{}" fill="{}" class="fy-pulse" style="--delay:{pulse_delay:.1}s"/>"#,
+                fmt_svg_coord(hpt.x),
+                fmt_svg_coord(hpt.y),
+                fmt_svg_coord(pulse_r),
                 pal.map_node
             );
         }
@@ -477,11 +496,25 @@ fn render_org_map_panel(
         };
         let _ = write!(
             svg,
-            r#"<circle cx="{hx:.1}" cy="{hy:.1}" r="{dot_r:.2}" fill="{}"{dot_attr}/>"#,
+            r#"<circle cx="{}" cy="{}" r="{dot_r:.2}" fill="{}"{dot_attr}/>"#,
+            fmt_svg_coord(hpt.x),
+            fmt_svg_coord(hpt.y),
             pal.map_node
         );
     }
     svg.push_str("</g>");
+}
+
+fn format_share_pct(count: u64, total: u64) -> String {
+    if count == 0 || total == 0 {
+        return "0%".to_string();
+    }
+    let pct = ((count as f64) * 100.0 / (total as f64)).round() as u64;
+    if pct == 0 {
+        "<1%".to_string()
+    } else {
+        format!("{pct}%")
+    }
 }
 
 fn render_org_country_bars(
@@ -503,12 +536,12 @@ fn render_org_country_bars(
 
     for (slot, stat) in countries.iter().take(2).enumerate() {
         let share = (stat.count as f64) / (total_located as f64);
-        let pct = (share * 100.0).round() as u64;
+        let pct_str = format_share_pct(stat.count, total_located);
         let base_x = if slot == 0 { 372.0 } else { 538.0 };
         let bar_x = base_x + 58.0;
         let bar_max_w = 92.0;
-        // Scale bar width proportionally to actual share with a 6px minimum visible width.
-        let bar_w = (share * bar_max_w).clamp(6.0, bar_max_w);
+        // Scale progress bar proportionally to true share with a 6px minimum visible width (zero counts already filtered)
+        let bar_w = svg_coord((share * bar_max_w).clamp(6.0, bar_max_w));
         let opacity = if slot == 0 { "1" } else { "0.82" };
         let delay = if slot == 0 { "0.85s" } else { "1.0s" };
         let bar_attr = if no_animate {
@@ -516,11 +549,16 @@ fn render_org_country_bars(
         } else {
             format!(r#" class="fy-bar" style="--delay:{delay}""#)
         };
-        // `stat.code` is a `CountryCode` (statically verified two-letter uppercase ASCII, safe fixed width).
+        // `stat.code` is a `CountryCode` (statically verified 2-letter uppercase ASCII, safe fixed width)
         let _ = write!(
             svg,
-            r#"<text x="{base_x:.0}" y="274" fill="{}" font-size="12">{} {pct}%</text><rect x="{bar_x:.0}" y="265" width="{bar_max_w:.0}" height="8" rx="4" fill="{}"/><rect x="{bar_x:.0}" y="265" width="{bar_w:.1}" height="8" rx="4" fill="{}" opacity="{opacity}"{bar_attr}/>"#,
-            pal.fg, stat.code, pal.panel, pal.star_primary
+            r#"<text x="{base_x:.0}" y="274" fill="{}" font-size="12">{} {}</text><rect x="{bar_x:.0}" y="265" width="{bar_max_w:.0}" height="8" rx="4" fill="{}"/><rect x="{bar_x:.0}" y="265" width="{}" height="8" rx="4" fill="{}" opacity="{opacity}"{bar_attr}/>"#,
+            pal.fg,
+            stat.code,
+            escape_xml(&pct_str),
+            pal.panel,
+            fmt_svg_coord(bar_w),
+            pal.star_primary
         );
     }
 
@@ -531,14 +569,14 @@ fn render_org_country_bars(
         let mut parts: Vec<String> = Vec::new();
         let mut shown_count: u64 = countries.iter().take(2).map(|c| c.count).sum();
         for stat in countries.iter().skip(2).take(take_extra) {
-            let pct = ((stat.count as f64) * 100.0 / (total_located as f64)).round() as u64;
+            let pct_str = format_share_pct(stat.count, total_located);
             shown_count += stat.count;
-            parts.push(format!("{} {pct}%", stat.code));
+            parts.push(format!("{} {pct_str}", stat.code));
         }
         let rest = total_located.saturating_sub(shown_count);
         if rest > 0 {
-            let rest_pct = ((rest as f64) * 100.0 / (total_located as f64)).round() as u64;
-            parts.push(format!("{} {rest_pct}%", copy.org_other_label));
+            let rest_pct = format_share_pct(rest, total_located);
+            parts.push(format!("{} {rest_pct}", copy.org_other_label));
         }
         let candidate = parts.join(" · ");
         if estimate_text_width(&candidate, 12.0) <= max_summary_w || take_extra == 0 {

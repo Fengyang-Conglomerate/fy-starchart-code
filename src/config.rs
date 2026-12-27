@@ -6,11 +6,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::model::SecondaryKind;
-use crate::refined::{HexColor, deserialize_opt_hex_color, parse_repo_id, parse_trimmed_name};
+use crate::refined::{
+    HexColor, deserialize_opt_hex_color, parse_file_prefix, parse_org_name, parse_package_name,
+    parse_repo_id, parse_unscoped_package_name,
+};
 
 pub use crate::refined::is_valid_hex_color;
 
 /// Header metric display style.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HeaderStyle {
@@ -22,6 +26,7 @@ pub enum HeaderStyle {
 }
 
 /// Repository release event source.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseSource {
@@ -32,7 +37,20 @@ pub enum ReleaseSource {
     Tags,
 }
 
+/// Date resolution strategy for published GitHub Releases.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseDateStrategy {
+    /// Take the earlier of `published_at` and `created_at` (default, keeping backfilled historical releases aligned to their original date).
+    #[default]
+    Earliest,
+    /// Prefer `published_at` (falling back to `created_at` when absent; suited for repositories using `release-drafter`).
+    Published,
+}
+
 /// Chart color theme.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Theme {
@@ -54,6 +72,7 @@ impl Theme {
 }
 
 /// Chart language.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lang {
     /// English.
@@ -108,7 +127,7 @@ pub struct FileConfig {
     /// Repository names to exclude in org mode (e.g. `.github`).
     #[serde(default)]
     pub exclude_repos: Vec<String>,
-    /// Incremental history JSON snapshot path (default: `data/history.json`).
+    /// Incremental history snapshot file path (default: `data/history.toml` for repo mode, `data/org-history.toml` for org mode; also supports `.json`).
     pub history: Option<PathBuf>,
     /// Output directory for generated SVGs (default: `charts`).
     pub output_dir: Option<PathBuf>,
@@ -130,6 +149,9 @@ pub struct FileConfig {
     /// Release event source (default: `releases`, or opt-in `tags`).
     #[serde(default)]
     pub release_source: ReleaseSource,
+    /// Date resolution strategy for published GitHub Releases (default: `earliest`, or `published` for `release-drafter` repos).
+    #[serde(default)]
+    pub release_date: ReleaseDateStrategy,
     /// Secondary axis configuration.
     #[serde(default)]
     pub secondary: SecondaryConfig,
@@ -165,32 +187,48 @@ impl FileConfig {
     /// Returns [`Error`] if reading the file or parsing TOML fails.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        toml::from_str(&text).map_err(|source| Error::Toml {
-            path: path.to_path_buf(),
-            source,
-        })
+        toml::from_str(&text)
+            .map_err(|source| Error::toml_de(format!("parsing config {}", path.display()), source))
     }
 
-    /// Validates boundary constraints on declared configuration fields (repository ID format, non-empty organization name, and non-blank package entries).
+    /// Validates boundary constraints on declared configuration fields (repository ID, organization name, file prefix, and package names).
     ///
     /// Note: hex color fields are statically verified by [`HexColor`] at construction and deserialization time, so no redundant validation is needed here.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if the repository ID is invalid, the organization name is blank, or `secondary.packages` contains only blank entries.
+    /// Returns [`Error::InvalidInput`] if the repository ID, organization name, file prefix, or any package name is invalid.
     pub fn validate(&self) -> Result<()> {
         if let Some(repo) = &self.repo {
             let _ = parse_repo_id(repo)?;
         }
         if let Some(org) = &self.org {
-            let _ = parse_trimmed_name("org", org)?;
+            let _ = parse_org_name(org)?;
         }
-        if !self.secondary.packages.is_empty()
-            && self.secondary.packages.iter().all(|p| p.trim().is_empty())
-        {
-            return Err(Error::InvalidInput(
-                "secondary.packages cannot contain only blank entries".into(),
-            ));
+        if let Some(prefix) = &self.file_prefix {
+            let _ = parse_file_prefix(prefix)?;
+        }
+        if !self.secondary.packages.is_empty() {
+            let mut non_blank = 0_usize;
+            for pkg in &self.secondary.packages {
+                if pkg.trim().is_empty() {
+                    continue;
+                }
+                non_blank += 1;
+                match self.secondary.kind {
+                    SecondaryKind::Crates | SecondaryKind::Pypi => {
+                        let _ = parse_unscoped_package_name(pkg)?;
+                    }
+                    SecondaryKind::Npm | SecondaryKind::None | SecondaryKind::Custom => {
+                        let _ = parse_package_name(pkg)?;
+                    }
+                }
+            }
+            if non_blank == 0 {
+                return Err(Error::InvalidInput(
+                    "secondary.packages cannot contain only blank entries".into(),
+                ));
+            }
         }
         Ok(())
     }

@@ -43,10 +43,12 @@ jobs:
       - name: Clippy check
         run: |
           cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --no-default-features --features fetch --lib --locked -- -D warnings
           cargo clippy --no-default-features --lib --locked -- -D warnings
       - name: Run tests
         run: |
           cargo test --locked
+          cargo test --no-default-features --features fetch --locked
           cargo test --no-default-features --locked
       - name: Doc check
         env:

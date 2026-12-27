@@ -2,15 +2,17 @@
 //! star history SVG chart generator.
 //!
 //! This crate provides both a programmatic Rust API and a CLI binary with the following highlights:
-//! - **Fully self-hosted**: a single binary fetches GitHub / package registry data, maintains
-//!   incremental JSON history snapshots, and renders static SVGs with zero external links or
-//!   third-party online services;
+//! - **Fully self-hosted**: a single binary fetches GitHub / package registry data, atomically
+//!   persists compact TOML/JSON incremental history snapshots, and renders static SVGs with zero
+//!   external links or third-party online services;
 //! - **Opt-in feature gating**: `cli` and `fetch` are enabled by default; disable default features
 //!   (`default-features = false`) when embedding as a pure offline, zero-network layout and SVG
 //!   rendering library;
 //! - **Static refinement type boundaries**: [`refined::HexColor`], [`refined::CountryCode`],
-//!   [`refined::RepoId`], and [`refined::NonEmptyPoints`] built on `fy-refine` enforce core
-//!   invariants at compile time;
+//!   [`refined::RepoId`], [`refined::OrgName`], [`refined::PackageName`],
+//!   [`refined::FilePrefix`], [`refined::NonEmptyPoints`], and finite double-precision
+//!   [`refined::SvgCoord`] (`RationalF64`) built on `fy-refine` enforce core invariants at compile
+//!   time and type boundaries;
 //! - **Deterministic cross-platform layout**: monospace width estimation, Nice Numbers dual-axis
 //!   aligned grids, a three-tier `SemVer` funnel + greedy NMS preventing overlap across 80+
 //!   releases, and four-direction milestone collision avoidance;

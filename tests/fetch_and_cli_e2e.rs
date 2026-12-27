@@ -355,7 +355,7 @@ fn github_repo_weekly_history_and_releases_pagination_end_to_end() {
     *base_url_holder.lock().expect("lock base") = server.base_url().to_string();
 
     let client = server.test_client();
-    let hist = fetch_repo_history(&client, "/org/demo/", Some("token-abc")).expect("fetch repo");
+    let hist = fetch_repo_history(&client, "org/demo", Some("token-abc")).expect("fetch repo");
     assert_eq!(hist.repo, "org/demo");
     assert_eq!(hist.latest_stars(), 33);
     assert!(hist.stars.len() >= 31);
@@ -895,12 +895,10 @@ fn npm_secondary_adapter_chunking_and_errors() {
             .latest_value(),
         0
     );
-    assert_eq!(
-        fetch_npm_downloads(&client, &["missing-npm".into()], today, None, None)
-            .expect("404")
-            .latest_value(),
-        0
-    );
+    assert!(matches!(
+        fetch_npm_downloads(&client, &["missing-npm".into()], today, None, None),
+        Err(Error::Http { .. })
+    ));
     assert!(matches!(
         fetch_npm_downloads(&client, &["err-npm".into()], today, None, None),
         Err(Error::Http { .. })
@@ -936,6 +934,7 @@ fn pypi_secondary_adapter_baseline_stitching_and_errors() {
         kind: SecondaryKind::Pypi,
         label_en: None,
         label_zh: None,
+        packages: vec![],
         points: vec![DailyPoint {
             date: NaiveDate::from_ymd(2026, 10, 1).expect("d1"),
             value: 1_000,
@@ -951,9 +950,16 @@ fn pypi_secondary_adapter_baseline_stitching_and_errors() {
     .expect("pypi with baseline");
     assert_eq!(pypi_series.points[0].value, 1_025);
     assert_eq!(pypi_series.points[1].value, 1_060);
+    // Preserve existing PyPI baseline instead of resetting to zero on empty increments
     assert_eq!(
         fetch_pypi_downloads(&client, &["empty-pkg".into()], Some(&prev_pypi), None, None)
-            .expect("empty")
+            .expect("empty preserves baseline")
+            .latest_value(),
+        1_000
+    );
+    assert_eq!(
+        fetch_pypi_downloads(&client, &["empty-pkg".into()], None, None, None)
+            .expect("empty without baseline")
             .latest_value(),
         0
     );
@@ -1222,6 +1228,7 @@ fn cli_end_to_end_org_and_offline_render() {
             assert_eq!(countries[0].code, "JP");
         }
         HistorySnapshot::Repo(_) => panic!("expected org snapshot"),
+        _ => panic!("unexpected snapshot variant"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1369,6 +1376,450 @@ fn cli_animate_override_and_nested_init_parent_dirs() {
     run_with_client(cli_anim, &client).expect("render animate override");
     let anim_svg = std::fs::read_to_string(anim_out.join("org-overview.en.dark.svg")).unwrap();
     assert!(anim_svg.contains("<style>"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn github_stargazers_fallback_403_returns_error_and_preserves_existing_snapshot() {
+    let dir = temp_test_dir("fallback_403_guard");
+    let snap_path = dir.join("data/history.toml");
+    let existing_snap = HistorySnapshot::Repo(fy_starchart::model::RepoHistory {
+        repo: "acme/rate-limited".into(),
+        updated_at: NaiveDate::from_ymd(2026, 2, 1).unwrap(),
+        stars: vec![
+            DailyPoint {
+                date: NaiveDate::from_ymd(2026, 1, 1).unwrap(),
+                value: 20,
+            },
+            DailyPoint {
+                date: NaiveDate::from_ymd(2026, 2, 1).unwrap(),
+                value: 100,
+            },
+        ],
+        releases: vec![],
+        secondary: None,
+    });
+    existing_snap.save(&snap_path).unwrap();
+    let original_bytes = std::fs::read(&snap_path).unwrap();
+
+    // Cover both page-1 and page-2 HTTP 403 rate-limit failures
+    for fail_on_page2 in [false, true] {
+        let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let base_ref = Arc::clone(&base_holder);
+        let server = MockServer::start(move |req| {
+            let base = base_ref.lock().unwrap().clone();
+            match req.target.as_str() {
+                "/repos/acme/rate-limited" => MockReply::json(
+                    200,
+                    r#"{"stargazers_count":150,"created_at":"2025-12-01T00:00:00Z"}"#,
+                ),
+                "/repos/acme/rate-limited/stargazers/history?per_page=30&page=1" => {
+                    MockReply::json(404, "{}")
+                }
+                "/repos/acme/rate-limited/stargazers?per_page=100" if !fail_on_page2 => {
+                    MockReply::json(403, r#"{"message":"API rate limit exceeded"}"#)
+                }
+                "/repos/acme/rate-limited/stargazers?per_page=100" => MockReply::json(
+                    200,
+                    r#"[{"starred_at":"2026-01-01T00:00:00Z","user":{"login":"u1"}}]"#,
+                )
+                .with_header(
+                    "Link",
+                    format!(
+                        r#"<{base}/repos/acme/rate-limited/stargazers?per_page=100&page=2>; rel="next""#
+                    ),
+                ),
+                "/repos/acme/rate-limited/stargazers?per_page=100&page=2" => {
+                    MockReply::json(403, r#"{"message":"API rate limit exceeded"}"#)
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        });
+        *base_holder.lock().unwrap() = server.base_url().to_string();
+
+        let cli = Cli::try_parse_from([
+            "fy-starchart",
+            "repo",
+            "--repo",
+            "acme/rate-limited",
+            "--history",
+            snap_path.to_str().unwrap(),
+            "--output-dir",
+            dir.join("charts").to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = run_with_client(cli, &server.test_client()).expect_err("403 must fail");
+        assert!(matches!(err, Error::Http { .. }));
+        // Existing snapshot remains byte-for-byte untouched
+        assert_eq!(std::fs::read(&snap_path).unwrap(), original_bytes);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_switching_crates_to_pypi_does_not_contaminate_pypi_baseline() {
+    let dir = temp_test_dir("cross_source_pypi_guard");
+    let server = start_cli_mock_server();
+    let client = server.test_client();
+    let hist_path = dir.join("data/history.toml");
+    let out_dir = dir.join("charts");
+
+    // 1. Fetch crates.io first (cumulative 400)
+    let cli_crates = Cli::try_parse_from([
+        "fy-starchart",
+        "repo",
+        "--repo",
+        "acme/app",
+        "--history",
+        hist_path.to_str().unwrap(),
+        "--output-dir",
+        out_dir.to_str().unwrap(),
+        "--secondary",
+        "crates",
+        "--packages",
+        "acme-crate",
+    ])
+    .unwrap();
+    run_with_client(cli_crates, &client).unwrap();
+
+    // 2. Switch secondary axis to PyPI (70 downloads); crates.io's 400 must not leak into PyPI baseline
+    let cli_pypi = Cli::try_parse_from([
+        "fy-starchart",
+        "repo",
+        "--repo",
+        "acme/app",
+        "--history",
+        hist_path.to_str().unwrap(),
+        "--output-dir",
+        out_dir.to_str().unwrap(),
+        "--secondary",
+        "pypi",
+        "--packages",
+        "acme-py",
+    ])
+    .unwrap();
+    run_with_client(cli_pypi, &client).unwrap();
+
+    let loaded = HistorySnapshot::load(&hist_path).unwrap();
+    match loaded {
+        HistorySnapshot::Repo(r) => {
+            let sec = r.secondary.expect("pypi secondary");
+            assert_eq!(sec.kind, SecondaryKind::Pypi);
+            assert_eq!(sec.packages, vec!["acme-py".to_string()]);
+            assert_eq!(sec.latest_value(), 70);
+        }
+        _ => panic!("expected repo snapshot"),
+    }
+
+    // Direct library call passing a crates series must also never contaminate the PyPI baseline
+    let crates_sec = SecondarySeries {
+        kind: SecondaryKind::Crates,
+        label_en: None,
+        label_zh: None,
+        packages: vec!["acme-crate".into()],
+        points: vec![DailyPoint {
+            date: NaiveDate::from_ymd(2026, 1, 1).unwrap(),
+            value: 500_000,
+        }],
+    };
+    let pypi_direct =
+        fetch_pypi_downloads(&client, &["acme-py".into()], Some(&crates_sec), None, None).unwrap();
+    assert_eq!(pypi_direct.latest_value(), 70);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn github_cross_origin_next_link_rejected_and_unquoted_rel_next_accepted() {
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref = Arc::clone(&base_holder);
+    let server = MockServer::start(move |req| {
+        let base = base_ref.lock().unwrap().clone();
+        match req.target.as_str() {
+            "/repos/acme/evil-link" | "/repos/acme/unquoted-link" => MockReply::json(
+                200,
+                r#"{"stargazers_count":1,"created_at":"2026-01-01T00:00:00Z"}"#,
+            ),
+            "/repos/acme/evil-link/stargazers/history?per_page=30&page=1"
+            | "/repos/acme/unquoted-link/stargazers/history?per_page=30&page=1" => {
+                MockReply::json(204, "")
+            }
+            "/repos/acme/evil-link/stargazers?per_page=100" => {
+                MockReply::json(200, r#"[{"starred_at":"2026-01-02T00:00:00Z"}]"#)
+                    .with_header("Link", r#"<http://127.0.0.1:1/steal-token>; rel="next""#)
+            }
+            "/repos/acme/unquoted-link/stargazers?per_page=100" => {
+                MockReply::json(200, r#"[{"starred_at":"2026-01-02T00:00:00Z"}]"#).with_header(
+                    "Link",
+                    format!(
+                        "<{base}/repos/acme/unquoted-link/stargazers?per_page=100&page=2>; REL=NEXT"
+                    ),
+                )
+            }
+            "/repos/acme/unquoted-link/stargazers?per_page=100&page=2" => {
+                MockReply::json(200, "[]")
+            }
+            "/repos/acme/unquoted-link/releases?per_page=100" => MockReply::json(200, "[]"),
+            _ => MockReply::json(404, "{}"),
+        }
+    });
+    *base_holder.lock().unwrap() = server.base_url().to_string();
+    let client = server.test_client();
+
+    let err = fetch_repo_history(&client, "acme/evil-link", Some("secret-token"))
+        .expect_err("cross-origin next link must be blocked");
+    assert!(matches!(err, Error::Http { .. }));
+    assert!(err.to_string().contains("cross-origin"));
+
+    let ok = fetch_repo_history(&client, "acme/unquoted-link", Some("tok")).unwrap();
+    assert_eq!(ok.latest_stars(), 1);
+}
+
+#[test]
+fn http_client_honors_retry_after_and_adapters_dedup_packages() {
+    let attempts = Arc::new(Mutex::new(0_usize));
+    let att_ref = Arc::clone(&attempts);
+    let server = MockServer::start(move |req| match req.target.as_str() {
+        "/crates/my-crate" => {
+            let mut n = att_ref.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                MockReply::json(429, "slow down").with_header("Retry-After", "0")
+            } else {
+                MockReply::json(200, r#"{"crate":{"downloads":120}}"#)
+            }
+        }
+        "/crates/my-crate/downloads" => MockReply::json(
+            200,
+            r#"{"version_downloads":[{"date":"2026-12-20","downloads":20}]}"#,
+        ),
+        path if path.starts_with("/npm/") && path.ends_with("/@scope/pkg") => MockReply::json(
+            200,
+            r#"{"downloads":[{"day":"2026-12-20","downloads":45}]}"#,
+        ),
+        "/pypi/my-pkg/overall?mirrors=false" => {
+            MockReply::json(200, r#"{"data":[{"date":"2026-12-20","downloads":30}]}"#)
+        }
+        _ => MockReply::json(404, "{}"),
+    });
+    let client = server
+        .test_client()
+        .with_retry_base_delay(Duration::from_millis(1));
+
+    // crates.io: my-crate and MY_CRATE deduplicate equivalently and are fetched only once
+    let crates_res =
+        fetch_crates_downloads(&client, &["my-crate".into(), "MY_CRATE".into()], None, None)
+            .unwrap();
+    assert_eq!(crates_res.latest_value(), 120);
+    assert_eq!(crates_res.packages, vec!["my-crate".to_string()]);
+
+    // npm: @scope/pkg and @SCOPE/pkg deduplicate while supporting scoped paths
+    let today = NaiveDate::today_utc();
+    let npm_res = fetch_npm_downloads(
+        &client,
+        &["@scope/pkg".into(), "@SCOPE/pkg".into()],
+        today,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(npm_res.latest_value(), 45);
+    assert_eq!(npm_res.packages, vec!["@scope/pkg".to_string()]);
+
+    // PyPI: PEP 503 canonical deduplication (My_Pkg / my.pkg / my-pkg are equivalent)
+    let pypi_res = fetch_pypi_downloads(
+        &client,
+        &["My_Pkg".into(), "my.pkg".into(), "my-pkg".into()],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(pypi_res.latest_value(), 30);
+    assert_eq!(pypi_res.packages, vec!["my-pkg".to_string()]);
+}
+
+#[test]
+fn github_org_single_pass_fallback_identity_guard_and_geo_preservation() {
+    let server = MockServer::start(|req| match req.target.as_str() {
+        "/orgs/singlepass/repos?type=public&per_page=100" => MockReply::json(
+            200,
+            r#"[{"name":"r1","full_name":"singlepass/r1","archived":false,"fork":false,"stargazers_count":2}]"#,
+        ),
+        "/repos/singlepass/r1/stargazers?per_page=100" => MockReply::json(
+            200,
+            r#"[
+                {"starred_at":"2026-02-01T00:00:00Z","user":{"login":"alice"}},
+                {"starred_at":"2026-02-02T00:00:00Z","user":{"login":"bob"}}
+            ]"#,
+        ),
+        "/users/alice" => MockReply::json(200, r#"{"location":"Beijing, China"}"#),
+        "/users/bob" => MockReply::json(200, r#"{"location":"Chicago, IL"}"#),
+        _ => MockReply::json(404, "{}"),
+    });
+    let client = server.test_client();
+
+    let first = fetch_org_history(&client, "singlepass", Some("tok"), &[], None).unwrap();
+    assert_eq!(first.region_count(), 2);
+    // Verify /stargazers is requested only in a single pass (no duplicate second pass for logins)
+    let stargazer_reqs = server
+        .requests()
+        .iter()
+        .filter(|r| r.target == "/repos/singlepass/r1/stargazers?per_page=100")
+        .count();
+    assert_eq!(stargazer_reqs, 1);
+
+    // Unauthenticated re-run preserves existing country distribution instead of clearing it
+    let no_tok = fetch_org_history(&client, "singlepass", None, &[], Some(&first)).unwrap();
+    assert_eq!(no_tok.countries, first.countries);
+
+    // Mismatched existing snapshot organization fails immediately
+    assert!(matches!(
+        fetch_org_history(&client, "other-org", Some("tok"), &[], Some(&first)),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn cli_fail_fast_rejects_invalid_inputs_before_network() {
+    let dir = temp_test_dir("cli_fail_fast");
+    let server = MockServer::start(|_| MockReply::json(500, "should not be called"));
+    let client = server.test_client();
+
+    let wrong_repo_snap = dir.join("wrong-repo.toml");
+    HistorySnapshot::Repo(fy_starchart::model::RepoHistory {
+        repo: "other/repo".into(),
+        updated_at: NaiveDate::from_ymd(2026, 1, 1).unwrap(),
+        stars: vec![],
+        releases: vec![],
+        secondary: None,
+    })
+    .save(&wrong_repo_snap)
+    .unwrap();
+
+    for argv in [
+        vec![
+            "fy-starchart",
+            "repo",
+            "--repo",
+            "acme/app",
+            "--history",
+            wrong_repo_snap.to_str().unwrap(),
+        ],
+        vec![
+            "fy-starchart",
+            "repo",
+            "--repo",
+            "acme/app",
+            "--secondary",
+            "crates",
+        ],
+        vec![
+            "fy-starchart",
+            "repo",
+            "--repo",
+            "acme/app",
+            "--secondary",
+            "custom",
+        ],
+        vec![
+            "fy-starchart",
+            "repo",
+            "--repo",
+            "acme/app",
+            "--file-prefix",
+            "../../evil",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        assert!(matches!(
+            run_with_client(cli, &client),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "fail-fast validations must trigger zero network calls"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_migrates_legacy_json_to_toml_and_honors_release_date_published() {
+    let dir = temp_test_dir("cli_migrate_and_reldate");
+    let server = MockServer::start(|req| match req.target.as_str() {
+        "/repos/acme/app" => MockReply::json(
+            200,
+            r#"{"stargazers_count":20,"created_at":"2026-02-01T00:00:00Z"}"#,
+        ),
+        "/repos/acme/app/stargazers/history?per_page=30&page=1" => {
+            let ts = NaiveDate::from_ymd(2026, 3, 1).unwrap().to_unix_days() * 86_400;
+            MockReply::json(
+                200,
+                format!(r#"[{{"week":{ts},"days":[10,0,10,0,0,0,0]}}]"#),
+            )
+        }
+        "/repos/acme/app/releases?per_page=100" => MockReply::json(
+            200,
+            r#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"published_at":"2026-03-10T00:00:00Z","created_at":"2026-01-15T00:00:00Z"}]"#,
+        ),
+        _ => MockReply::json(404, "{}"),
+    });
+    let client = server.test_client();
+
+    let legacy_json = dir.join("data/history.json");
+    let target_toml = dir.join("data/history.toml");
+    let early_day = NaiveDate::from_ymd(2025, 6, 1).unwrap();
+    HistorySnapshot::Repo(fy_starchart::model::RepoHistory {
+        repo: "acme/app".into(),
+        updated_at: early_day,
+        stars: vec![DailyPoint {
+            date: early_day,
+            value: 3,
+        }],
+        releases: vec![],
+        secondary: None,
+    })
+    .save(&legacy_json)
+    .unwrap();
+    assert!(!target_toml.exists());
+
+    let migrate_cli = Cli::try_parse_from([
+        "fy-starchart",
+        "repo",
+        "--repo",
+        "acme/app",
+        "--history",
+        target_toml.to_str().unwrap(),
+        "--output-dir",
+        dir.join("charts").to_str().unwrap(),
+        "--release-date",
+        "published",
+    ])
+    .unwrap();
+    run_with_client(migrate_cli, &client).unwrap();
+
+    assert!(target_toml.exists());
+    match HistorySnapshot::load(&target_toml).unwrap() {
+        HistorySnapshot::Repo(r) => {
+            assert_eq!(
+                r.stars[0],
+                DailyPoint {
+                    date: early_day,
+                    value: 3
+                }
+            );
+            assert_eq!(
+                r.releases[0].date,
+                NaiveDate::from_ymd(2026, 3, 10).unwrap()
+            );
+        }
+        _ => panic!("expected repo snapshot"),
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

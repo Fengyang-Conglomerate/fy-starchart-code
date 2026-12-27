@@ -66,14 +66,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          PRERELEASE_FLAG=""
+          PRERELEASE_CREATE_FLAG=""
+          PRERELEASE_EDIT_FLAG="--prerelease=false"
           if [[ "$TAG_NAME" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
+            PRERELEASE_CREATE_FLAG="--prerelease"
+            PRERELEASE_EDIT_FLAG="--prerelease"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md
+            gh release edit "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md "$PRERELEASE_EDIT_FLAG"
           else
-            gh release create "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md $PRERELEASE_FLAG
+            gh release create "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md $PRERELEASE_CREATE_FLAG
           fi
 
   star-history:

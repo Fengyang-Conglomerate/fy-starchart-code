@@ -1,4 +1,4 @@
-//! External data fetch layer: unified HTTP client, retry backoff, and adapters for GitHub, `crates.io`, `npm`, `PyPI`, and custom local time series.
+//! External data fetching layer: unified HTTP client, exponential backoff with `Retry-After`, same-origin verification, and multi-ecosystem adapters.
 
 pub mod crates_io;
 pub mod custom;
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 
-/// Default HTTP `User-Agent` (compliant with GitHub and `crates.io` API policies).
+/// Default HTTP `User-Agent` (compliant with GitHub and crates.io guidelines).
 pub const DEFAULT_USER_AGENT: &str = concat!(
     "fy-starchart/",
     env!("CARGO_PKG_VERSION"),
@@ -22,14 +22,17 @@ pub const DEFAULT_USER_AGENT: &str = concat!(
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 /// Default `crates.io` API base URL.
 pub const DEFAULT_CRATES_API_BASE: &str = "https://crates.io/api/v1/crates";
-/// Default `npm` Registry downloads API base URL.
+/// Default `npm` registry downloads API base URL.
 pub const DEFAULT_NPM_API_BASE: &str = "https://api.npmjs.org/downloads/range";
 /// Default `PyPI` (`pypistats.org`) API base URL.
 pub const DEFAULT_PYPISTATS_API_BASE: &str = "https://pypistats.org/api/packages";
-/// Default base retry backoff duration (`1s`).
+/// Default base backoff delay for retries (`1s`).
 pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
-/// Default polite rate-limit interval between `crates.io` requests (`1.1s`, satisfying `<= 1 req/s`).
+/// Default polite delay between `crates.io` requests (`1.1s`, honoring `<= 1 req/s`).
 pub const DEFAULT_CRATES_REQUEST_DELAY: Duration = Duration::from_millis(1100);
+
+/// Upper cap for a single `Retry-After` sleep (60 seconds) to prevent anomalous headers from stalling the process.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
 
 /// Raw response from a single HTTP GET request.
 #[derive(Debug, Clone)]
@@ -39,7 +42,7 @@ pub(crate) struct HttpResponse {
     pub(crate) link: Option<String>,
 }
 
-/// Lightweight synchronous HTTP client (built on `ureq` + `rustls`) supporting 202 / 429 / 5xx retry backoff and configurable API base URLs.
+/// Lightweight synchronous HTTP client wrapper (built on `ureq` + `rustls`) supporting 202 / 429 / 5xx retries and configurable API base URLs.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     agent: ureq::Agent,
@@ -78,7 +81,7 @@ impl HttpClient {
         }
     }
 
-    /// Overrides the client `User-Agent` (ignoring empty or whitespace-only values) while preserving configured API base URLs and backoff settings.
+    /// Overrides the client `User-Agent` (leaving it unchanged when empty/blank) while preserving configured API bases and backoff settings.
     #[must_use]
     pub fn with_user_agent(mut self, user_agent: Option<&str>) -> Self {
         if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
@@ -115,21 +118,21 @@ impl HttpClient {
         self
     }
 
-    /// Overrides the base exponential retry backoff duration (set to `Duration::ZERO` to skip sleeps in offline mock tests).
+    /// Overrides the base exponential backoff delay (set to `Duration::ZERO` in offline mock tests to skip sleeping).
     #[must_use]
     pub const fn with_retry_base_delay(mut self, delay: Duration) -> Self {
         self.retry_base_delay = delay;
         self
     }
 
-    /// Overrides the polite rate-limit interval between consecutive `crates.io` requests.
+    /// Overrides the polite delay between consecutive `crates.io` requests.
     #[must_use]
     pub const fn with_crates_request_delay(mut self, delay: Duration) -> Self {
         self.crates_request_delay = delay;
         self
     }
 
-    /// Returns the active `User-Agent` string.
+    /// Returns the active `User-Agent`.
     #[must_use]
     pub fn user_agent(&self) -> &str {
         &self.user_agent
@@ -159,19 +162,19 @@ impl HttpClient {
         &self.pypi_api_base
     }
 
-    /// Returns the configured base retry backoff duration.
+    /// Returns the configured base retry backoff delay.
     #[must_use]
     pub const fn retry_base_delay(&self) -> Duration {
         self.retry_base_delay
     }
 
-    /// Returns the configured `crates.io` request interval.
+    /// Returns the configured delay between `crates.io` requests.
     #[must_use]
     pub const fn crates_request_delay(&self) -> Duration {
         self.crates_request_delay
     }
 
-    /// Executes an HTTP GET request with bounded exponential backoff retries on `202 Accepted` (GitHub stats warm-up), `429`, and `5xx`.
+    /// Executes a GET request with exponential backoff starting at `1x` for `202 Accepted` (GitHub stats warm-up), `429`, and `5xx` responses (preferring `Retry-After` when present).
     pub(crate) fn get_raw(
         &self,
         url: &str,
@@ -193,17 +196,25 @@ impl HttpClient {
                         .get("link")
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_retry_after);
                     let body = resp.body_mut().read_to_string().map_err(|e| {
                         Error::http(url, format!("failed reading response body: {e}"))
                     })?;
 
                     let retryable = status == 202 || status == 429 || (500..=599).contains(&status);
                     if retryable && attempt < max_retries {
-                        attempt += 1;
                         let factor = (1_u32 << attempt.min(4)).min(16);
-                        let backoff = self.retry_base_delay.saturating_mul(factor);
-                        if !backoff.is_zero() {
-                            thread::sleep(backoff);
+                        attempt += 1;
+                        if !self.retry_base_delay.is_zero() {
+                            let exp_backoff = self.retry_base_delay.saturating_mul(factor);
+                            let wait = retry_after.unwrap_or(exp_backoff);
+                            if !wait.is_zero() {
+                                thread::sleep(wait);
+                            }
                         }
                         continue;
                     }
@@ -211,8 +222,8 @@ impl HttpClient {
                 }
                 Err(err) => {
                     if attempt < max_retries {
-                        attempt += 1;
                         let factor = (1_u32 << attempt.min(3)).min(8);
+                        attempt += 1;
                         let backoff = self.retry_base_delay.saturating_mul(factor);
                         if !backoff.is_zero() {
                             thread::sleep(backoff);
@@ -226,17 +237,95 @@ impl HttpClient {
     }
 }
 
-/// Parses the `rel="next"` pagination URL from an HTTP `Link` response header.
+/// Parses an integer-seconds HTTP `Retry-After` header value, clamping it to a safe upper bound.
+#[must_use]
+pub(crate) fn parse_retry_after(header_val: &str) -> Option<Duration> {
+    let secs: u64 = header_val.trim().parse().ok()?;
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+/// Parses the next-page URL from an HTTP `Link` header (RFC 8288 compliant, supporting unquoted, case-insensitive, and multi-token `rel="prev next"` values).
 #[must_use]
 pub(crate) fn parse_next_link(link_header: &str) -> Option<String> {
     for part in link_header.split(',') {
         let mut pieces = part.split(';').map(str::trim);
         let url_part = pieces.next()?;
-        let is_next = pieces.any(|p| p == r#"rel="next""#);
+        let is_next = pieces.any(|param| {
+            let Some((key, val)) = param.split_once('=') else {
+                return false;
+            };
+            if !key.trim().eq_ignore_ascii_case("rel") {
+                return false;
+            }
+            let val = val.trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(val);
+            unquoted
+                .split_ascii_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("next"))
+        });
         if is_next {
             let trimmed = url_part.strip_prefix('<')?.strip_suffix('>')?;
             return Some(trimmed.to_string());
         }
     }
     None
+}
+
+/// Verifies whether `candidate` shares the exact same origin (`scheme` and normalized `host:port`, rejecting userinfo spoofing) as `base`.
+#[must_use]
+pub(crate) fn is_same_origin(base: &str, candidate: &str) -> bool {
+    let Some(base_origin) = parse_http_origin(base) else {
+        return false;
+    };
+    let Some(cand_origin) = parse_http_origin(candidate) else {
+        return false;
+    };
+    base_origin == cand_origin
+}
+
+fn parse_http_origin(url: &str) -> Option<(String, String, u16)> {
+    let trimmed = url.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80_u16,
+        "https" => 443_u16,
+        _ => return None,
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        if ipv6.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        (h.to_ascii_lowercase(), p.parse::<u16>().ok()?)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+
+    Some((scheme, host, port))
 }

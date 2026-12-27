@@ -229,6 +229,7 @@ fn dual_axis_aligns_skewed_start_and_end_dates_and_renders_boundary_releases() {
             kind: SecondaryKind::Crates,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![
                 DailyPoint {
                     date: d_start,
@@ -282,6 +283,7 @@ fn repo_svg_legend_single_and_wrapped_with_dual_axis_and_short_span() {
             kind: SecondaryKind::Crates,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![DailyPoint {
                 date: d2,
                 value: 120,
@@ -323,6 +325,7 @@ fn repo_svg_legend_single_and_wrapped_with_dual_axis_and_short_span() {
             kind: SecondaryKind::None,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![DailyPoint {
                 date: d1,
                 value: 999,
@@ -426,6 +429,7 @@ fn repo_svg_scales_axis_by_true_peak_expands_early_release_bounds_and_supports_z
             kind: SecondaryKind::Custom,
             label_en: Some("DAU".into()),
             label_zh: None,
+            packages: vec![],
             points: vec![
                 DailyPoint {
                     date: d_peak,
@@ -455,4 +459,271 @@ fn repo_svg_scales_axis_by_true_peak_expands_early_release_bounds_and_supports_z
     };
     let svg_no_rel = render_repo(&hist, Theme::Dark, Lang::En, &no_rel_opts);
     assert!(!svg_no_rel.contains(">v0.1<"));
+}
+
+#[test]
+fn render_repo_defends_unsorted_and_duplicate_series_without_nan() {
+    let d1 = NaiveDate::from_ymd(2026, 1, 1).unwrap();
+    let d2 = NaiveDate::from_ymd(2026, 2, 1).unwrap();
+    let d3 = NaiveDate::from_ymd(2026, 3, 1).unwrap();
+
+    // Unsorted and duplicate-date inputs must never cause min_date > max_date or SVG NaN/-0.0
+    let messy_repo = RepoHistory {
+        repo: "acme/messy\x00\x07name".into(),
+        updated_at: d3,
+        stars: vec![
+            DailyPoint {
+                date: d3,
+                value: 90,
+            },
+            DailyPoint {
+                date: d1,
+                value: 10,
+            },
+            DailyPoint {
+                date: d2,
+                value: 40,
+            },
+            DailyPoint {
+                date: d2,
+                value: 55,
+            },
+        ],
+        releases: vec![
+            ReleaseEvent {
+                tag: "v0.1.0".into(),
+                date: d2,
+                prerelease: false,
+            },
+            ReleaseEvent {
+                tag: "v0.1.1".into(),
+                date: d2,
+                prerelease: false,
+            },
+        ],
+        secondary: Some(SecondarySeries {
+            kind: SecondaryKind::Crates,
+            label_en: None,
+            label_zh: None,
+            packages: vec![],
+            points: vec![
+                DailyPoint {
+                    date: d3,
+                    value: 500,
+                },
+                DailyPoint {
+                    date: d1,
+                    value: 100,
+                },
+                DailyPoint {
+                    date: d2,
+                    value: 250,
+                },
+                DailyPoint {
+                    date: d2,
+                    value: 300,
+                },
+            ],
+        }),
+    };
+    let svg_repo = render_repo(
+        &messy_repo,
+        Theme::Dark,
+        Lang::En,
+        &RenderOptions::default(),
+    );
+    assert!(!svg_repo.contains("NaN"));
+    assert!(!svg_repo.contains("inf\""));
+    assert!(!svg_repo.contains(" inf "));
+    assert!(!svg_repo.contains("Infinity"));
+    assert!(!svg_repo.contains("-0.0"));
+    assert!(!svg_repo.contains('\x00'));
+    assert!(!svg_repo.contains('\x07'));
+    assert!(svg_repo.contains("acme/messyname"));
+}
+
+#[test]
+fn render_org_defends_unsorted_and_duplicate_series_without_nan() {
+    let d1 = NaiveDate::from_ymd(2026, 1, 1).unwrap();
+    let d3 = NaiveDate::from_ymd(2026, 3, 1).unwrap();
+    let messy_org = OrgHistory {
+        org: "acme".into(),
+        updated_at: d3,
+        repo_count: 2,
+        stars: vec![
+            DailyPoint {
+                date: d3,
+                value: 80,
+            },
+            DailyPoint {
+                date: d1,
+                value: 10,
+            },
+            DailyPoint {
+                date: d1,
+                value: 20,
+            },
+        ],
+        countries: vec![],
+        user_locations: std::collections::BTreeMap::new(),
+    };
+    let svg_org = render_org(
+        &messy_org,
+        Theme::Light,
+        Lang::ZhCn,
+        &RenderOptions::default(),
+    );
+    assert!(!svg_org.contains("NaN"));
+    assert!(!svg_org.contains("inf\""));
+    assert!(!svg_org.contains(" inf "));
+    assert!(!svg_org.contains("Infinity"));
+    assert!(!svg_org.contains("-0.0"));
+    assert!(svg_org.contains("★ 80"));
+}
+
+#[test]
+fn render_repo_truncates_ultra_long_name_dedups_x_axis_and_isolates_uids() {
+    let d1 = NaiveDate::from_ymd(2026, 1, 1).unwrap();
+    let d2 = NaiveDate::from_ymd(2026, 2, 20).unwrap(); // 50-day span whose midpoint still falls in 2026-01
+
+    let ultra_long = RepoHistory {
+        repo: "ExtremelyLongOrganizationNameForLayoutStressTesting/an-equally-absurdly-long-repository-name-exceeding-ninety-five-characters".into(),
+        updated_at: d2,
+        stars: vec![
+            DailyPoint { date: d1, value: 10 },
+            DailyPoint { date: d2, value: 50 },
+        ],
+        releases: vec![ReleaseEvent {
+            tag: "v1.0.0".into(),
+            date: d2,
+            prerelease: false,
+        }],
+        secondary: None,
+    };
+
+    let badges_svg = render_repo(
+        &ultra_long,
+        Theme::Dark,
+        Lang::En,
+        &RenderOptions::default(),
+    );
+    assert!(badges_svg.contains('…'));
+    // 45-59 day spans must not duplicate 2026-01 at the midpoint (only one >2026-01< and one >2026-02<)
+    assert_eq!(badges_svg.matches(">2026-01<").count(), 1);
+    assert_eq!(badges_svg.matches(">2026-02<").count(), 1);
+
+    let legend_opts = RenderOptions {
+        header_style: HeaderStyle::Legend,
+        ..RenderOptions::default()
+    };
+    let legend_svg = render_repo(&ultra_long, Theme::Dark, Lang::En, &legend_opts);
+    assert!(legend_svg.contains('…'));
+    assert!(legend_svg.contains("1 releases"));
+
+    // Same-month span (2026-05-01..2026-05-25) uses MM-DD instead of repeating 2026-05 on both sides
+    let same_month = RepoHistory {
+        repo: "acme/same-month".into(),
+        updated_at: NaiveDate::from_ymd(2026, 5, 25).unwrap(),
+        stars: vec![
+            DailyPoint {
+                date: NaiveDate::from_ymd(2026, 5, 1).unwrap(),
+                value: 3,
+            },
+            DailyPoint {
+                date: NaiveDate::from_ymd(2026, 5, 25).unwrap(),
+                value: 8,
+            },
+        ],
+        releases: vec![],
+        secondary: None,
+    };
+    let same_month_svg = render_repo(
+        &same_month,
+        Theme::Light,
+        Lang::En,
+        &RenderOptions::default(),
+    );
+    assert!(same_month_svg.contains(">05-01<"));
+    assert!(same_month_svg.contains(">05-25<"));
+    assert!(!same_month_svg.contains(">2026-05<"));
+
+    // Distinct target repositories emit distinct SVG IDs to avoid inline collisions on the same page
+    let other_repo = RepoHistory {
+        repo: "acme/another-repo".into(),
+        ..same_month
+    };
+    let other_svg = render_repo(
+        &other_repo,
+        Theme::Light,
+        Lang::En,
+        &RenderOptions::default(),
+    );
+    let id1 = same_month_svg
+        .split("id=\"fy-sg-")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap();
+    let id2 = other_svg
+        .split("id=\"fy-sg-")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap();
+    assert_ne!(id1, id2);
+}
+
+#[test]
+fn render_org_filters_zero_countries_shows_sub_one_pct_and_harmonizes_custom_colors() {
+    let today = NaiveDate::from_ymd(2026, 12, 27).unwrap();
+    let org = OrgHistory {
+        org: "acme".into(),
+        updated_at: today,
+        repo_count: 5,
+        stars: vec![
+            DailyPoint {
+                date: today.add_days(-60),
+                value: 100,
+            },
+            DailyPoint {
+                date: today,
+                value: 500,
+            },
+        ],
+        countries: vec![
+            CountryStat::new(parse_country_code("CN").unwrap(), 499),
+            CountryStat::new(parse_country_code("US").unwrap(), 1), // 0.2% -> <1%
+            CountryStat::new(parse_country_code("DE").unwrap(), 0), // Zero-count entries must not render bars
+        ],
+        user_locations: std::collections::BTreeMap::new(),
+    };
+
+    let mut custom_opts = RenderOptions::default();
+    custom_opts.colors.dark_primary = Some(parse_hex_color("#3b82f6").unwrap());
+    custom_opts.colors.light_primary = Some(parse_hex_color("#256").unwrap());
+    custom_opts.colors.light_secondary = Some(parse_hex_color("#16a34a").unwrap());
+    let dark_svg = render_org(&org, Theme::Dark, Lang::En, &custom_opts);
+    assert!(dark_svg.contains("CN 100%"));
+    assert!(dark_svg.contains("US &lt;1%"));
+    assert!(!dark_svg.contains("DE 0%"));
+    assert!(!dark_svg.contains("DE &lt;1%"));
+    // Primary color override harmonizes map heat tiers with no leftover hardcoded amber shades
+    assert!(!dark_svg.contains("#523d15"));
+    assert!(!dark_svg.contains("#a36b11"));
+    assert!(dark_svg.contains("#3b82f6"));
+
+    let light_svg = render_org(&org, Theme::Light, Lang::ZhCn, &custom_opts);
+    assert!(!light_svg.contains("#fde68a"));
+    assert!(light_svg.contains("#256"));
+
+    // Batch render entrypoint also rejects path-traversal file_prefix values
+    let dir = std::env::temp_dir().join(format!("fy_starchart_bad_pfx_{}", std::process::id()));
+    let res = render_snapshot_batch(
+        &HistorySnapshot::Org(org),
+        &dir,
+        "../../escape",
+        &[Lang::En],
+        &[Theme::Dark],
+        &RenderOptions::default(),
+    );
+    assert!(res.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

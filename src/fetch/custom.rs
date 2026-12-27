@@ -1,4 +1,4 @@
-//! Custom local time-series file adapter: supports standard JSON and CSV (`date,value`) for arbitrary third-party ecosystems.
+//! Custom local time-series adapter supporting standard JSON and CSV (`date,value`) for arbitrary ecosystems.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,23 +16,24 @@ enum CustomJsonPayload {
     Wrapped { points: Vec<DailyPoint> },
 }
 
-/// Loads a custom secondary-axis time series from a local JSON or CSV file.
+/// Loads custom secondary-axis time-series data from a local JSON or CSV file.
 ///
-/// Supports three input formats:
+/// Supported input formats:
 /// - JSON array: `[{"date": "2026-01-01", "value": 120}, ...]`
 /// - JSON object: `{"points": [{"date": "2026-01-01", "value": 120}, ...]}`
-/// - CSV text (with optional `date,value` header): `2026-01-01,120`
+/// - CSV text (with optional `date,value` header and accurate 1-based line numbers on errors): `2026-01-01,120`
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if reading fails, the format is invalid, or no valid data points are present.
+/// Returns [`Error`] if reading the file fails, the format is invalid, or no data points are present.
 pub fn load_custom_series(
     path: &Path,
     label_en: Option<String>,
     label_zh: Option<String>,
 ) -> Result<SecondarySeries> {
     let raw = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let trimmed = without_bom.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidInput(format!(
             "custom series file is empty: {}",
@@ -47,7 +48,8 @@ pub fn load_custom_series(
             CustomJsonPayload::Array(pts) | CustomJsonPayload::Wrapped { points: pts } => pts,
         }
     } else {
-        parse_csv_points(trimmed, path)?
+        // Preserve leading blank lines so 1-based CSV error line numbers match the source file exactly
+        parse_csv_points(without_bom, path)?
     };
 
     if points.is_empty() {
@@ -70,6 +72,7 @@ pub fn load_custom_series(
         kind: SecondaryKind::Custom,
         label_en,
         label_zh,
+        packages: Vec::new(),
         points: normalized,
     })
 }
@@ -91,7 +94,7 @@ fn parse_csv_points(content: &str, path: &Path) -> Result<Vec<DailyPoint>> {
         };
         let lhs = lhs.trim();
         let rhs = rhs.trim();
-        // Skip the first non-comment header row (allowing leading `#` comments or blank lines).
+        // Skip the first non-comment header row even after leading `#` comments or blank lines
         if out.is_empty() && !seen_header && lhs.eq_ignore_ascii_case("date") {
             seen_header = true;
             continue;

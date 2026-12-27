@@ -1,5 +1,4 @@
-//! Deterministic monospace text-width estimation, XML escaping, and two-segment pill-badge
-//! geometry.
+//! Deterministic monospace text-width estimation, XML 1.0 safe escaping, long-title truncation, and two-segment pill-badge geometry.
 
 /// Global monospace font stack used across all rendered SVGs.
 pub const MONO_FONT_STACK: &str = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', monospace";
@@ -10,20 +9,50 @@ pub const MONO_FONT_STACK: &str = "ui-monospace, SFMono-Regular, Menlo, Monaco, 
 pub fn estimate_text_width(text: &str, font_size: f64) -> f64 {
     let mut width = 0.0_f64;
     for ch in text.chars() {
-        if (ch as u32) > 0x2E80 || ch == '★' {
-            width += font_size;
-        } else {
-            width += font_size * 0.60;
-        }
+        width += char_width(ch, font_size);
     }
     width
 }
 
-/// Escape XML/SVG special characters so repository names and labels cannot break SVG markup.
+#[must_use]
+fn char_width(ch: char, font_size: f64) -> f64 {
+    if (ch as u32) > 0x2E80 || ch == '★' {
+        font_size
+    } else {
+        font_size * 0.60
+    }
+}
+
+/// Truncate overly long text with a trailing `…` to fit within `max_w` pixels at `font_size`; returns the original text unchanged if it already fits.
+#[must_use]
+pub fn truncate_to_width(text: &str, font_size: f64, max_w: f64) -> String {
+    if estimate_text_width(text, font_size) <= max_w {
+        return text.to_string();
+    }
+    let ellipsis_w = estimate_text_width("…", font_size);
+    let budget = (max_w - ellipsis_w).max(font_size);
+    let mut out = String::new();
+    let mut used = 0.0_f64;
+    for ch in text.chars() {
+        let ch_w = char_width(ch, font_size);
+        if used + ch_w > budget {
+            break;
+        }
+        out.push(ch);
+        used += ch_w;
+    }
+    out.push('…');
+    out
+}
+
+/// Escape XML 1.0 / SVG special characters while stripping control characters and non-characters disallowed by XML 1.0.
 #[must_use]
 pub fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if is_xml10_disallowed(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -34,6 +63,12 @@ pub fn escape_xml(input: &str) -> String {
         }
     }
     out
+}
+
+#[must_use]
+const fn is_xml10_disallowed(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(cp, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F | 0xFFFE | 0xFFFF)
 }
 
 /// Exact geometry and optical alignment metrics for a two-segment pill badge.
