@@ -1,10 +1,21 @@
-//! Linear Nice Numbers tick generation, compact number formatting, and dual-axis grid alignment.
+//! Linear Nice Numbers tick algorithm, compact number formatting, and dual-axis grid alignment.
+//!
+//! # Examples
+//!
+//! ```
+//! use fy_starchart::layout::nice::{LinearAxis, fmt_commas, fmt_num};
+//!
+//! let axis = LinearAxis::nice(1_420, 4);
+//! assert_eq!(axis.ticks.len(), 5);
+//! assert!(axis.max >= 1_420.0 * 1.14);
+//! assert_eq!(fmt_num(84_200.0), "84.2k");
+//! assert_eq!(fmt_commas(5_120), "5,120");
+//! ```
 
-/// Computed linear axis scale with a fixed interval count so left and right gridlines align
-/// pixel-for-pixel.
+/// Computed linear axis ticks with a fixed interval count so left and right gridlines align pixel-for-pixel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinearAxis {
-    /// Axis upper bound (equal to `step * intervals`).
+    /// Upper axis bound (`step * intervals`).
     pub max: f64,
     /// Step size per grid interval.
     pub step: f64,
@@ -13,10 +24,9 @@ pub struct LinearAxis {
 }
 
 impl LinearAxis {
-    /// Compute a fixed-interval linear axis using Nice Numbers (`Q = [1, 2, 2.5, 5, 10]`).
+    /// Computes a fixed-interval linear axis using Nice Numbers (candidate factors `Q = [1, 2, 2.5, 5, 10]`).
     ///
-    /// Reserves `14%` top headroom above `max_val` (at least `intervals as f64`) so endpoints and
-    /// milestone capsules do not touch the top edge.
+    /// Reserves `14%` headroom above `max_val` (at least `intervals`) so curve endpoints and milestone pills never crowd the top border.
     #[must_use]
     pub fn nice(max_val: u64, intervals: usize) -> Self {
         let intervals = intervals.max(1);
@@ -41,7 +51,7 @@ impl LinearAxis {
         Self { max, step, ticks }
     }
 
-    /// Map a data value to a plot Y pixel coordinate (top at `y0`, bottom at `y0 + plot_h`).
+    /// Maps a data value to a plot Y pixel coordinate (`y0` at top, `y0 + plot_h` at bottom).
     #[must_use]
     pub fn map_y(&self, value: f64, y0: f64, plot_h: f64) -> f64 {
         if self.max <= 0.0 {
@@ -52,8 +62,7 @@ impl LinearAxis {
     }
 }
 
-/// Format a number compactly (`M` for `>= 1_000_000`, `k` for `>= 1_000`, up to 1 decimal place
-/// without trailing `.0`).
+/// Formats a number compactly (`M` for `>= 1_000_000`, `k` for `>= 1_000`, up to 1 decimal place without trailing `.0`).
 #[must_use]
 pub fn fmt_num(n: f64) -> String {
     let abs = n.abs();
@@ -66,7 +75,7 @@ pub fn fmt_num(n: f64) -> String {
     }
 }
 
-/// Format an integer with thousands separators (e.g., `5,120`) for organization header KPI pills.
+/// Formats an integer with comma thousands separators (e.g., `5,120`) for organization header KPI chips.
 #[must_use]
 pub fn fmt_commas(n: u64) -> String {
     let digits = n.to_string();

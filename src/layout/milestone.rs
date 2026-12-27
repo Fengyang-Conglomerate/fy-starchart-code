@@ -1,9 +1,9 @@
-//! Automatic milestone tier scaling and four-direction AABB collision-avoidance solver.
+//! Automatic star milestone tier selection and four-way bounding-box (AABB) collision-avoidance solver.
 
 use crate::layout::nice::fmt_num;
 use crate::layout::text::estimate_text_width;
 
-/// Placed geometry for a milestone capsule along the curve.
+/// Geometric specification for a milestone pill placed along the star curve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedMilestone {
     /// Milestone threshold value (e.g., `100`, `500`, `1000`).
@@ -12,13 +12,13 @@ pub struct PlacedMilestone {
     pub x: f64,
     /// Data anchor Y coordinate on the curve.
     pub y: f64,
-    /// Top-left X coordinate of the capsule.
+    /// Pill top-left X coordinate.
     pub bx: f64,
-    /// Top-left Y coordinate of the capsule.
+    /// Pill top-left Y coordinate.
     pub by: f64,
-    /// Capsule width in pixels.
+    /// Pill width in pixels.
     pub width: f64,
-    /// Capsule height (fixed at `20px`).
+    /// Pill height in pixels (fixed `20px`).
     pub height: f64,
     /// Display label (e.g., `100★`, `1k★`).
     pub label: String,
@@ -38,7 +38,7 @@ impl Rect {
     }
 }
 
-/// Choose 3-4 milestone thresholds scaled to `max_stars` across arbitrary orders of magnitude.
+/// Automatically selects 3-4 milestone thresholds scaled to the current peak star count (extensible across arbitrary orders of magnitude).
 #[must_use]
 pub fn milestone_targets(max_stars: u64) -> Vec<u64> {
     if max_stars < 50 {
@@ -56,7 +56,7 @@ pub fn milestone_targets(max_stars: u64) -> Vec<u64> {
     if max_stars < 25_000 {
         return vec![1_000, 5_000, 10_000, 15_000];
     }
-    // Scale geometrically by order of magnitude for large repositories to keep 3-4 clean milestones
+    // Scale geometrically by order of magnitude for very large repos to keep 3-4 clean milestones per chart.
     let exp = (max_stars as f64).log10().floor() as u32;
     let base = 10_u64.saturating_pow(exp.saturating_sub(1));
     [1_u64, 2, 5, 10, 20, 50, 100]
@@ -73,10 +73,10 @@ pub fn milestone_targets(max_stars: u64) -> Vec<u64> {
         .collect()
 }
 
-/// Solve non-overlapping milestone capsule positions for curve samples `(x, y, value)`.
+/// Solves collision-free milestone pill placement for curve sample points `(x, y, value)`.
 ///
-/// Tries four candidate offsets in priority order (above, raised above, upper-left, lower-right)
-/// clamped inside the plot area; drops a milestone if all four positions collide.
+/// Tries four candidate anchor offsets in priority order (`above -> elevated above -> upper-left -> lower-right`)
+/// clamped to the safe plot area; drops a lower-priority milestone if all four positions collide.
 #[must_use]
 pub fn place_milestones(
     points: &[(f64, f64, u64)],
@@ -85,7 +85,7 @@ pub fn place_milestones(
     plot_w: f64,
     plot_h: f64,
 ) -> Vec<PlacedMilestone> {
-    let Some(&(_, _, max_stars)) = points.last() else {
+    let Some(max_stars) = points.iter().map(|&(_, _, v)| v).max() else {
         return Vec::new();
     };
     let targets = milestone_targets(max_stars);
@@ -97,7 +97,7 @@ pub fn place_milestones(
     let mut occupied: Vec<Rect> = Vec::new();
     let height = 20.0_f64;
 
-    // Four candidate offsets: above -> raised above -> upper-left -> lower-right
+    // Four candidate offsets: above -> elevated above -> upper-left -> lower-right
     let offsets = [
         (0.0_f64, -32.0_f64),
         (0.0, -46.0),
@@ -112,7 +112,7 @@ pub fn place_milestones(
         let Some(idx) = points.iter().position(|&(_, _, v)| v >= thr) else {
             continue;
         };
-        // Skip if the very first point already exceeds the threshold to avoid edge crowding
+        // Skip the first point if the series starts already above the threshold (e.g., missing early history) to avoid edge crowding.
         if idx == 0 {
             continue;
         }

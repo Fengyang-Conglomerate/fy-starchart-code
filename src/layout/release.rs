@@ -1,11 +1,12 @@
-//! Multi-release three-tier `SemVer` funnel, growth-inflection weighting, and greedy NMS overlap
-//! avoidance.
+//! Multi-release three-tier `SemVer` funnel, growth-inflection weighting, and greedy non-maximum suppression (NMS) anti-overlap filter.
+
+use std::cmp::Ordering;
 
 use crate::date::NaiveDate;
 use crate::layout::text::estimate_text_width;
 use crate::model::{DailyPoint, ReleaseEvent};
 
-/// Structured version number parsed via loose `SemVer` rules.
+/// Structured version number parsed via `SemVer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemVer {
     /// Major version.
@@ -14,13 +15,12 @@ pub struct SemVer {
     pub minor: u64,
     /// Patch version.
     pub patch: u64,
-    /// Whether a prerelease suffix is present (e.g., `-alpha`, `-beta`, `-rc.1`).
+    /// Whether a prerelease identifier is present (e.g., `-alpha`, `-beta`, `-rc.1`).
     pub prerelease: bool,
 }
 
 impl SemVer {
-    /// Loosely parse common version tags (optional `v`/`V` prefix, `MAJOR.MINOR` or
-    /// `MAJOR.MINOR.PATCH`, optional prerelease/build metadata).
+    /// Loosely parses common version tags (supporting optional `v`/`V` prefix, `MAJOR.MINOR` or `MAJOR.MINOR.PATCH`, and prerelease suffixes).
     #[must_use]
     pub fn parse_loose(tag: &str) -> Option<Self> {
         let trimmed = tag.trim();
@@ -53,57 +53,83 @@ impl SemVer {
             prerelease: has_pre,
         })
     }
+
+    /// Returns a numeric sort key for ordering same-day releases (prereleases sort before the matching final release).
+    #[must_use]
+    pub const fn sort_key(self) -> (u64, u64, u64, bool) {
+        (self.major, self.minor, self.patch, !self.prerelease)
+    }
 }
 
-/// A release tag selected for placement in the top release track.
+/// Compares two [`ReleaseEvent`] items by release date ascending, then same-day `SemVer` order ascending, then tag name ascending.
+#[must_use]
+pub fn cmp_release_event(a: &ReleaseEvent, b: &ReleaseEvent) -> Ordering {
+    a.date
+        .cmp(&b.date)
+        .then_with(
+            || match (SemVer::parse_loose(&a.tag), SemVer::parse_loose(&b.tag)) {
+                (Some(va), Some(vb)) => va.sort_key().cmp(&vb.sort_key()),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        )
+        .then_with(|| a.tag.cmp(&b.tag))
+}
+
+/// Sorts releases in place by date ascending and same-day `SemVer` order ascending.
+pub fn sort_releases(releases: &mut [ReleaseEvent]) {
+    releases.sort_by(cmp_release_event);
+}
+
+/// Selected release pill placed on the dedicated header release track.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedRelease {
-    /// Original Git release tag.
+    /// Original release tag name.
     pub tag: String,
-    /// Compact display label for the top track (e.g., `v0.1`, `v1.0`, `v0.2.1`).
+    /// Compact display label shown in the header (e.g., `v0.1`, `v1.0`, `v0.2.1`).
     pub label: String,
-    /// Release publication date.
+    /// Release date.
     pub date: NaiveDate,
-    /// Center X pixel coordinate of the pill box (clamped inside the plot bounds to prevent edge clipping).
+    /// Pill center X pixel coordinate on the canvas (clamped inside the plot bounds to prevent clipping).
     pub x: f64,
-    /// Exact calendar X pixel coordinate on the timeline (used for the vertical dashed locator line).
+    /// Exact X pixel coordinate on the calendar timeline (used for the vertical drop guideline).
     pub anchor_x: f64,
-    /// Pill label width in pixels.
+    /// Pill width in pixels.
     pub width: f64,
     /// `SemVer` funnel tier (`1` highest, `2` medium, `3` lowest).
     pub tier: u8,
-    /// Combined ranking score.
+    /// Composite ranking score.
     pub score: f64,
 }
 
-/// Release selection result: top-track highlight pills plus all bottom X-axis tick positions.
+/// Release filtering result: selected header pills plus all subtle anonymous bottom X-axis tick positions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReleaseSelection {
-    /// Non-overlapping highlight release pills sorted left to right by X coordinate.
+    /// Selected header release pills ordered left-to-right (guaranteed zero overlap).
     pub chosen: Vec<PlacedRelease>,
-    /// X coordinates of every release for drawing subtle `3px` ticks along the bottom X-axis.
+    /// X pixel positions for every historical release, rendered as `3px` micro-ticks along the X-axis baseline.
     pub all_ticks: Vec<f64>,
 }
 
-/// Layout geometry and threshold parameters for release selection.
+/// Geometry and threshold parameters for release selection and layout.
 #[derive(Debug, Clone, Copy)]
 pub struct ReleaseLayoutParams {
-    /// Start date of the X-axis.
+    /// X-axis start date.
     pub min_date: NaiveDate,
-    /// End date of the X-axis.
+    /// X-axis end date.
     pub max_date: NaiveDate,
-    /// Left edge of the plot area in pixels.
+    /// Plot area left boundary in pixels.
     pub x0: f64,
     /// Plot area width in pixels.
     pub plot_w: f64,
-    /// Maximum number of highlight pills in the top release track.
+    /// Maximum number of featured release pills shown in the header.
     pub max_tags: usize,
-    /// Minimum center-to-center spacing between adjacent top-track pills in pixels.
+    /// Minimum center-to-center horizontal distance between adjacent header pills (pixels).
     pub min_dx: f64,
 }
 
-/// Select release pills via a three-tier `SemVer` funnel, 14-day growth-jump weighting, and greedy
-/// NMS.
+/// Runs the three-tier `SemVer` funnel, 14-day star-velocity inflection weighting, and greedy NMS anti-overlap selection.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn select_releases(
@@ -126,12 +152,23 @@ pub fn select_releases(
         };
     }
 
-    // Sort chronologically first to detect major/minor version jumps
+    // Sort by release date and same-day SemVer ascending to detect major/minor jumps accurately.
     let mut sorted: Vec<&ReleaseEvent> = releases.iter().collect();
-    sorted.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.tag.cmp(&b.tag)));
+    sorted.sort_by(|a, b| cmp_release_event(a, b));
+
+    // Ensure stars are sorted by date for binary search and use the true peak value to handle non-monotonic series.
+    let mut ordered_stars: Vec<DailyPoint> = stars.to_vec();
+    if !ordered_stars.windows(2).all(|w| w[0].date <= w[1].date) {
+        ordered_stars.sort_by_key(|p| p.date);
+    }
 
     let total_days = max_date.days_since(min_date).max(1) as f64;
-    let max_stars = stars.last().map_or(1, |p| p.value.max(1)) as f64;
+    let max_stars = ordered_stars
+        .iter()
+        .map(|p| p.value)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
     let total_count = sorted.len();
 
     let mut all_ticks = Vec::with_capacity(total_count);
@@ -140,7 +177,7 @@ pub fn select_releases(
     let mut prev_stable: Option<SemVer> = None;
 
     for (idx, rel) in sorted.iter().enumerate() {
-        // Align single-day repos (min_date == max_date) to the right edge alongside the endpoint dot
+        // For single-day timelines (day-one repos), align releases to the right edge alongside the data point.
         let ratio = if max_date == min_date {
             1.0
         } else {
@@ -166,7 +203,7 @@ pub fn select_releases(
                 _ => 3,
             }
         } else {
-            // Non-SemVer tags enter Tier 2 and compete by recency and star velocity
+            // Classify non-SemVer tags as tier 2 so they compete by recency and growth impact.
             2
         };
 
@@ -176,9 +213,9 @@ pub fn select_releases(
             prev_stable = Some(ver);
         }
 
-        // Weight by star growth jump within the 14-day post-release window
-        let stars_at_rel = stars_on_or_before(stars, rel.date);
-        let stars_after_14d = stars_on_or_before(stars, rel.date.add_days(14));
+        // Compute the 14-day post-release star growth spike as a scoring boost.
+        let stars_at_rel = stars_on_or_before(&ordered_stars, rel.date);
+        let stars_after_14d = stars_on_or_before(&ordered_stars, rel.date.add_days(14));
         let jump_ratio = (stars_after_14d.saturating_sub(stars_at_rel) as f64) / max_stars;
 
         let base_score = match tier {
@@ -192,7 +229,7 @@ pub fn select_releases(
         let label = format_compact_label(&rel.tag, parsed);
         let width = (estimate_text_width(&label, 12.0) + 12.0).ceil().max(44.0);
         let half_w = width / 2.0;
-        // Clamp boundary releases into the plot area while preserving exact calendar anchor_x
+        // Clamp boundary pills (e.g., first/last day) within plot bounds while preserving exact `anchor_x` for guidelines.
         let pill_x = if plot_w >= width {
             x.clamp(x0 + half_w, x0 + plot_w - half_w)
         } else {
@@ -214,7 +251,14 @@ pub fn select_releases(
         ));
     }
 
-    // Sort by descending score, breaking ties deterministically by newer date then tag
+    if max_tags == 0 {
+        return ReleaseSelection {
+            chosen: Vec::new(),
+            all_ticks,
+        };
+    }
+
+    // Sort by descending composite score, breaking ties by newer date and tag name for determinism.
     candidates.sort_by(|a, b| {
         b.0.score
             .total_cmp(&a.0.score)
@@ -227,7 +271,7 @@ pub fn select_releases(
         if chosen.len() >= max_tags {
             break;
         }
-        // Filter out Tier 3 (patch/prerelease) unless total releases <= 4 or it is the latest release
+        // Filter out tier 3 (patch/prerelease) by default unless total releases <= 4 or it is the latest release.
         if cand.tier == 3 && !is_latest && total_count > 4 {
             continue;
         }
@@ -244,13 +288,12 @@ pub fn select_releases(
     ReleaseSelection { chosen, all_ticks }
 }
 
-/// Format a compact top-track label: shorten `v1.0.0` to `v1.0` while keeping non-zero patch
-/// numbers and prerelease suffixes distinguishable.
+/// Formats a compact header release label: simplifies `v1.0.0` to `v1.0` while preserving non-zero patch versions and prerelease suffixes.
 #[must_use]
 fn format_compact_label(raw_tag: &str, parsed: Option<SemVer>) -> String {
     if let Some(v) = parsed {
         if v.prerelease {
-            // Truncate overly long prerelease tags
+            // Truncate overly long prerelease tags.
             return truncate_tag(raw_tag, 12);
         }
         if v.patch > 0 {
@@ -271,7 +314,7 @@ fn truncate_tag(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Look up the latest cumulative star count on or before `target`.
+/// Looks up the latest cumulative star count on or before `target`.
 fn stars_on_or_before(stars: &[DailyPoint], target: NaiveDate) -> u64 {
     match stars.binary_search_by_key(&target, |p| p.date) {
         Ok(idx) => stars[idx].value,

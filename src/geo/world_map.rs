@@ -1,13 +1,13 @@
-//! Offline simplified vector world map polygons and geographic region aggregation.
+//! Offline simplified vector world map polygons and geographic region aggregation module.
 //!
-//! Map silhouettes are original minimalist stylized vector polygons (compatible with `MIT OR Apache-2.0`),
-//! grouped into macro geographic regions to compute four-tier heatmap shading and top-three hotspot pulse anchors from stargazer country distributions.
+//! Map outlines are original minimalist stylized vector polygons (compatible with `MIT OR Apache-2.0`),
+//! grouped by macro-region to dynamically compute four-tier heat coloring and top-3 hotspot pulse coordinates from real stargazer country distributions.
 
 use std::collections::BTreeMap;
 
 use crate::model::CountryStat;
 
-/// Geographic heatmap region identifier on the simplified world map.
+/// Geographic heat region identifier on the simplified world map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MapRegion {
     /// North America (United States, Canada, Mexico, etc.).
@@ -32,33 +32,33 @@ pub enum MapRegion {
     Oceania,
 }
 
-/// Four-tier heatmap shading level.
+/// Four-tier shading level for the heatmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HeatTier {
-    /// Zero or minimal share (base neutral fill).
+    /// Zero or very low share (base neutral fill).
     Base,
     /// Low-to-moderate heat.
     Mid,
     /// High heat.
     High,
-    /// Peak hotspot region.
+    /// Peak heat region.
     Peak,
 }
 
-/// Geometry path and hotspot anchor for a single map region (in a `280x150` logical coordinate space).
+/// Geometry path and hotspot center for a single map region (in the `280x150` internal logical coordinate space).
 #[derive(Debug, Clone, Copy)]
 pub struct RegionShape {
-    /// Region identifier.
+    /// Region enum identifier.
     pub region: MapRegion,
-    /// Simplified SVG `path` data.
+    /// Simplified SVG `path` commands.
     pub path: &'static str,
-    /// Stroke width (thinner stroke for small islands).
+    /// Stroke width (thinner strokes for small islands).
     pub stroke_width: f64,
     /// Hotspot radar pulse center `(cx, cy)`.
     pub hotspot: (f64, f64),
 }
 
-/// All offline simplified world map region definitions (coordinate space `0..280 x 0..150`).
+/// All offline simplified world map region shapes (coordinate space `0..280 x 0..150`).
 pub const WORLD_SHAPES: &[RegionShape] = &[
     RegionShape {
         region: MapRegion::Greenland,
@@ -122,28 +122,32 @@ pub const WORLD_SHAPES: &[RegionShape] = &[
     },
 ];
 
-/// Maps an ISO 3166-1 alpha-2 country code to its simplified world map region.
+/// Maps an ISO 3166-1 alpha-2 code to its simplified world map region, returning `None` for unmapped codes.
 #[must_use]
-pub fn country_to_region(iso2: &str) -> MapRegion {
+pub fn country_to_region(iso2: &str) -> Option<MapRegion> {
     match iso2 {
-        "US" | "CA" | "MX" => MapRegion::NorthAmerica,
-        "BR" | "AR" | "CL" | "CO" | "PE" | "UY" | "VE" | "EC" => MapRegion::SouthAmerica,
-        "GL" => MapRegion::Greenland,
-        "GB" | "IE" => MapRegion::UkIreland,
+        "US" | "CA" | "MX" => Some(MapRegion::NorthAmerica),
+        "BR" | "AR" | "CL" | "CO" | "PE" | "UY" | "VE" | "EC" | "CR" | "PA" | "DO" | "CU"
+        | "GT" | "BO" | "PY" | "PR" => Some(MapRegion::SouthAmerica),
+        "GL" => Some(MapRegion::Greenland),
+        "GB" | "IE" => Some(MapRegion::UkIreland),
         "DE" | "FR" | "NL" | "CH" | "SE" | "NO" | "FI" | "DK" | "PL" | "ES" | "IT" | "PT"
         | "BE" | "AT" | "CZ" | "UA" | "RO" | "HU" | "GR" | "BG" | "SK" | "SI" | "HR" | "RS"
-        | "EE" | "LV" | "LT" | "IS" | "LU" => MapRegion::Europe,
-        "ZA" | "EG" | "NG" | "KE" | "MA" | "TN" | "DZ" | "GH" | "ET" => MapRegion::Africa,
-        "JP" => MapRegion::Japan,
+        | "EE" | "LV" | "LT" | "IS" | "LU" | "BY" => Some(MapRegion::Europe),
+        "ZA" | "EG" | "NG" | "KE" | "MA" | "TN" | "DZ" | "GH" | "ET" => Some(MapRegion::Africa),
+        "JP" => Some(MapRegion::Japan),
         "SG" | "ID" | "VN" | "TH" | "MY" | "PH" | "KH" | "MM" | "LA" | "BN" => {
-            MapRegion::SoutheastAsia
+            Some(MapRegion::SoutheastAsia)
         }
-        "AU" | "NZ" => MapRegion::Oceania,
-        _ => MapRegion::AsiaCore,
+        "AU" | "NZ" => Some(MapRegion::Oceania),
+        "CN" | "HK" | "TW" | "MO" | "KR" | "KP" | "IN" | "RU" | "IL" | "TR" | "AE" | "SA"
+        | "PK" | "BD" | "LK" | "NP" | "KZ" | "UZ" | "MN" | "IR" | "IQ" | "JO" | "LB" | "QA"
+        | "KW" | "OM" | "BH" | "AM" | "GE" | "AZ" => Some(MapRegion::AsiaCore),
+        _ => None,
     }
 }
 
-/// Radar pulse anchor for a top hotspot region.
+/// Anchor point for a hotspot radar pulse.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RegionHotspot {
     /// Target geographic region.
@@ -154,22 +158,23 @@ pub struct RegionHotspot {
     pub cy: f64,
 }
 
-/// Computed regional heatmap tiers and top-3 hotspot anchors.
+/// Computed region heat distribution and top-3 hotspots for the world map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegionHeat {
     /// Four-tier heat level per region.
     pub tiers: BTreeMap<MapRegion, HeatTier>,
-    /// Top 3 hotspot centers ordered descending by stargazer count.
+    /// Top-3 hotspot centers sorted by descending count.
     pub hotspots: Vec<RegionHotspot>,
 }
 
-/// Computes per-region heat tiers and top-3 hotspot centers from organization country statistics.
+/// Computes per-region heat tiers and top-3 hotspot centers from organization stargazer country statistics.
 #[must_use]
 pub fn compute_region_heat(countries: &[CountryStat]) -> RegionHeat {
     let mut region_counts: BTreeMap<MapRegion, u64> = BTreeMap::new();
     for stat in countries {
-        if stat.count > 0 {
-            let region = country_to_region(&stat.code);
+        if stat.count > 0
+            && let Some(region) = country_to_region(stat.code.as_inner())
+        {
             *region_counts.entry(region).or_insert(0) += stat.count;
         }
     }

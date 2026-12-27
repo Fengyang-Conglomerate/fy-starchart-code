@@ -4,6 +4,31 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 All notable changes to `fy-starchart` will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-27
+
+### Breaking Changes
+
+- **Refined Domain Type Boundaries**: Changed all four color fields on `ColorOverrides` to `Option<HexColor>` and `CountryStat::code` to a `fy-refine`-proven `CountryCode`; added the public `refined` module exposing `HexColor`, `CountryCode`, `RepoId`, `TrimmedName`, `NonEmptyPoints`, and their validation rules and parsers.
+- **More Accurate Offline Region Mapping**: Changed `geo::world_map::country_to_region` to return `Option<MapRegion>` instead of `MapRegion`, so unknown country codes are no longer silently mapped to Asia.
+
+### Added
+
+- **White-Box Zero-`unsafe` Refinement Boundaries via `fy-refine 0.3`**: Implemented `HexColor` (`#RGB`/`#RRGGBB`, eliminating SVG attribute injection at the library API boundary), `CountryCode` (ISO 3166-1 alpha-2), `RepoId` (single-pass `owner/repo` split blocking path traversal), `TrimmedName`, and `NonEmptyPoints` using `EqByte`/`NeByte`, `SplitOnceByte`, `IsTrimmed` (`O(1)` leading/trailing whitespace check), `Subset::{first_inner, last_inner}` (bounds-free non-empty slice access), and zero-recheck DST `ToOwned`, paired with user-friendly English error messages.
+- **Feature-Gated Architecture**: Added optional `cli` and `fetch` Cargo features (both enabled by default); downstream Rust crates can set `default-features = false` for a pure offline layout and SVG rendering engine with zero `clap`/`ureq`/`rustls` dependencies.
+- **Injectable HTTP Endpoints & Backoff Policy**: Added API base URL and retry/delay configuration methods to `HttpClient` along with `cli::run_with_client`, supporting GitHub Enterprise Server / mirrors and pure-stdlib local HTTP/1.1 end-to-end testing.
+- **CLI & Composite Action Enhancements**: Added `--animate` to override `no_animate = true` from `fy-starchart.toml`, exposed all common rendering/color/org-exclusion inputs in `action.yml` with strict `mode` validation, and refactored `release.yml` to reuse `star-history.yml` via `workflow_call` to eliminate workflow duplication.
+
+### Fixed
+
+- **Organization Fetching & Cache Robustness**: Fixed whitespace-only `GITHUB_TOKEN` values being treated as authenticated (triggering rate limits), repositories lacking weekly stats skipping paginated `/stargazers` fallback, historical `existing.stars` points being dropped on incremental updates, and rate-limit or transient errors permanently poisoning the `user_locations` cache; added a per-run cap on new user profile lookups.
+- **Single-Repo Fetching & Merge Semantics**: Fixed exhausted HTTP 202 retries on `/stargazers/history` not falling back to `/stargazers`, early-year 404 chunks in the npm adapter aborting and discarding later downloads, whitespace-only package lists silently returning zero, leading CSV comments preventing header skipping, and unstripped UTF-8 BOMs; updated `RepoHistory::try_merge_with` to verify repository identity, allow `--secondary none` to explicitly disable the secondary axis, and prune deleted releases.
+- **Layout, Rendering, Date, and Geo Accuracy**: Scaled axes and milestones to true series peaks (preventing clipping on non-monotonic or custom series); sorted same-day releases numerically by `SemVer`, included release dates in the chart time bounds, and supported `--max-release-tags 0`; enforced strict ASCII digit and ISO separator checks during date parsing; enforced word boundaries on English substring matches in the offline geo dictionary (eliminating false positives such as `"Indiana"` matching India) and stopped mapping unknown codes to Asia via `Option<MapRegion>`; added ultra-long org name truncation, defensive sorting for unsorted country lists, and true proportional bar widths for Top 2 regions on organization boards.
+
+### Documentation & Tests
+
+- Added runnable Rustdoc examples (doc-tests) for public library entrypoints and expanded the bilingual READMEs with installation instructions, full `fy-starchart.toml` field reference, Composite Action input table, and custom CSV/JSON format documentation.
+- Expanded integration tests covering data fetchers, CLI end-to-end flows, the binary entrypoint, refined domain types, and edge-case regressions, raising line coverage above 95%.
+
 ## [0.1.2] - 2026-12-26
 
 ### Fixed

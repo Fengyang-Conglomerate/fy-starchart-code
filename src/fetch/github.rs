@@ -1,5 +1,5 @@
-//! GitHub data adapter: single-repo `/stargazers/history` (with `202` retry and paginated `/stargazers` fallback),
-//! `/releases` listing, and organization multi-repo cumulative stars with incremental stargazer location aggregation.
+//! GitHub data fetch adapter: single-repo `/stargazers/history` (with 202 retries and paginated `/stargazers` fallback),
+//! `/releases` and `/tags` endpoints, and org-wide cumulative star and public stargazer location aggregation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,11 +10,12 @@ use crate::date::NaiveDate;
 use crate::error::{Error, Result};
 use crate::fetch::{HttpClient, parse_next_link};
 use crate::geo::aggregate_locations;
-use crate::layout::release::SemVer;
+use crate::layout::release::{SemVer, sort_releases};
 use crate::model::{DailyPoint, OrgHistory, ReleaseEvent, RepoHistory};
+use crate::refined::{parse_repo_id, parse_trimmed_name, split_repo_id};
 
-const GITHUB_API_BASE: &str = "https://api.github.com";
 const MAX_TAG_DATE_LOOKUPS: usize = 60;
+const MAX_NEW_USER_LOCATION_LOOKUPS: usize = 200;
 
 #[derive(Debug, Deserialize)]
 struct RepoMeta {
@@ -33,12 +34,24 @@ struct WeeklyStarBucket {
 #[derive(Debug, Deserialize)]
 struct StargazerTimestamp {
     starred_at: String,
-    user: Option<StargazerUserStub>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StargazerLoginItem {
+    Direct { login: String },
+    Wrapped { user: Option<StargazerUserStub> },
 }
 
 #[derive(Debug, Deserialize)]
 struct StargazerUserStub {
     login: String,
+}
+
+enum UserLocationOutcome {
+    Found(Option<String>),
+    RateLimited,
+    TransientError,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,9 +106,9 @@ struct OrgRepoItem {
 
 type WeeklyBuckets = Vec<(i64, [u64; 7])>;
 
-/// Expands weekly gain buckets from `/stargazers/history` into an ascending cumulative [`DailyPoint`] series.
+/// Expands weekly star buckets from `/stargazers/history` into a date-ascending cumulative [`DailyPoint`] series.
 ///
-/// Per the GitHub API contract, `week` is the Sunday 00:00 UTC Unix timestamp in seconds and `days` holds daily star gains from Sunday through Saturday.
+/// Per the API contract, `week` is the Unix timestamp (seconds) for Sunday 00:00 UTC, and `days` holds daily new stars from Sunday through Saturday.
 #[must_use]
 pub fn expand_weekly_history(
     buckets: &[(i64, [u64; 7])],
@@ -124,7 +137,7 @@ pub fn expand_weekly_history(
             continue;
         }
         seen_nonzero = true;
-        // Record only the initial point and value changes, then close with `today` for a crisp step line
+        // Record points only on the first non-zero day or when the value changes, then close at `today` for a crisp step line.
         if cumulative.last().is_none_or(|last| last.value != running) {
             cumulative.push(DailyPoint {
                 date,
@@ -154,7 +167,7 @@ pub fn expand_weekly_history(
         }];
     }
 
-    // Align the final value with the authoritative `stargazers_count` (accounts for unstars or pre-window history)
+    // Align with the repository's authoritative `stargazers_count` (accounting for unstars or pre-window history).
     let final_total = authoritative_total.unwrap_or(running);
     if cumulative.last().is_some_and(|p| p.date < today) {
         cumulative.push(DailyPoint {
@@ -172,7 +185,7 @@ pub fn expand_weekly_history(
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if the repository identifier is malformed, a network request fails, or GitHub returns an error status.
+/// Returns [`Error`] if the repository name is invalid, a network request fails, or the GitHub API returns an error status.
 pub fn fetch_repo_history(
     client: &HttpClient,
     repo: &str,
@@ -181,18 +194,19 @@ pub fn fetch_repo_history(
     fetch_repo_history_with_source(client, repo, token, ReleaseSource::Releases)
 }
 
-/// Fetches star history and release events from the configured source (GitHub Releases or opt-in Git Tags).
+/// Fetches star history and release events for a single repository from the specified release source (Releases or Git Tags).
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if the repository identifier is malformed, a network request fails, or GitHub returns an error status.
+/// Returns [`Error`] if the repository name is invalid, a network request fails, or the GitHub API returns an error status.
 pub fn fetch_repo_history_with_source(
     client: &HttpClient,
     repo: &str,
     token: Option<&str>,
     release_source: ReleaseSource,
 ) -> Result<RepoHistory> {
-    let (owner, name) = split_owner_repo(repo)?;
+    let repo_id = parse_repo_id(repo)?;
+    let (owner, name) = split_repo_id(repo_id.as_view());
     let today = NaiveDate::today_utc();
 
     let meta = fetch_repo_meta(client, owner, name, token)?;
@@ -219,7 +233,7 @@ pub fn fetch_repo_history_with_source(
     };
 
     Ok(RepoHistory {
-        repo: format!("{owner}/{name}"),
+        repo: repo_id.into_inner(),
         updated_at: today,
         stars,
         releases,
@@ -227,11 +241,10 @@ pub fn fetch_repo_history_with_source(
     })
 }
 
-/// Resolves the effective release date by taking the earlier of `published_at` and `created_at`.
+/// Resolves the effective date of a GitHub Release by parsing both `published_at` and `created_at` and taking the earlier date.
 ///
-/// For live releases both timestamps fall on the same day; for retroactively created GitHub Releases
-/// attached to historical tags, GitHub sets `created_at` to the original tag/commit timestamp, so
-/// taking the minimum restores accurate timeline placement.
+/// Normal releases share the same date; when a Release is backfilled for a historical Git tag, GitHub sets `created_at`
+/// to the original tag/commit timestamp, so taking the earlier value accurately restores its timeline position.
 #[must_use]
 pub fn resolve_release_date(published_at: Option<&str>, created_at: &str) -> Option<NaiveDate> {
     let published = published_at.and_then(|s| NaiveDate::parse_iso_prefix(s).ok());
@@ -244,7 +257,7 @@ pub fn resolve_release_date(published_at: Option<&str>, created_at: &str) -> Opt
     }
 }
 
-/// Filters raw `(tag_name, commit_sha)` pairs to loose `SemVer` tags up to `limit`.
+/// Filters `(tag_name, commit_sha)` pairs to `SemVer`-compatible tags, truncated to `limit`.
 #[must_use]
 pub fn filter_semver_tags(tags: &[(String, String)], limit: usize) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
@@ -259,11 +272,11 @@ pub fn filter_semver_tags(tags: &[(String, String)], limit: usize) -> Vec<(Strin
     out
 }
 
-/// Fetches cumulative star history and offline geographic distribution across public repositories of a GitHub organization, incrementally reusing cached user `location` entries.
+/// Fetches cumulative star history and offline geographic distribution across public repositories of a GitHub organization, incrementally reusing cached user locations.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on invalid input, network failure, missing organization, or insufficient permissions.
+/// Returns [`Error`] if a network request fails, the organization does not exist, or permissions are insufficient.
 pub fn fetch_org_history(
     client: &HttpClient,
     org: &str,
@@ -271,14 +284,10 @@ pub fn fetch_org_history(
     exclude_repos: &[String],
     existing: Option<&OrgHistory>,
 ) -> Result<OrgHistory> {
-    let org_trimmed = org.trim();
-    if org_trimmed.is_empty() {
-        return Err(Error::InvalidInput(
-            "organization name cannot be empty".into(),
-        ));
-    }
+    let org_name = parse_trimmed_name("organization name", org)?;
+    let auth_token = token.map(str::trim).filter(|s| !s.is_empty());
     let today = NaiveDate::today_utc();
-    let repos = fetch_org_public_repos(client, org_trimmed, token, exclude_repos)?;
+    let repos = fetch_org_public_repos(client, org_name.as_inner(), auth_token, exclude_repos)?;
 
     let mut per_repo_series: Vec<Vec<DailyPoint>> = Vec::with_capacity(repos.len());
     let mut cached_locations: BTreeMap<String, Option<String>> = existing
@@ -287,38 +296,67 @@ pub fn fetch_org_history(
     let mut all_stargazer_logins: BTreeSet<String> = BTreeSet::new();
 
     for repo in &repos {
-        let Some((owner, name)) = repo.full_name.split_once('/') else {
+        let Ok(repo_id) = parse_repo_id(&repo.full_name) else {
             continue;
         };
-        let series = match fetch_star_history_weekly(client, owner, name, token)? {
+        let (owner, name) = split_repo_id(repo_id.as_view());
+        let series = match fetch_star_history_weekly(client, owner, name, auth_token)? {
             Some(buckets) if !buckets.is_empty() => {
                 expand_weekly_history(&buckets, today, Some(repo.stargazers_count), None)
             }
+            _ if repo.stargazers_count > 0 => fetch_stargazers_fallback(
+                client,
+                owner,
+                name,
+                auth_token,
+                today,
+                repo.stargazers_count,
+                None,
+            )
+            .unwrap_or_else(|_| {
+                vec![DailyPoint {
+                    date: today,
+                    value: repo.stargazers_count,
+                }]
+            }),
             _ => vec![DailyPoint {
                 date: today,
-                value: repo.stargazers_count,
+                value: 0,
             }],
         };
         per_repo_series.push(series);
 
-        // Fetch repo stargazer logins for org geo distribution only when a token is provided (skip gracefully if denied)
-        if token.is_some()
+        // Only fetch stargazer lists for org geographic distribution when a non-empty auth token is provided (skip gracefully on error).
+        if auth_token.is_some()
             && repo.stargazers_count > 0
-            && let Ok(logins) = fetch_repo_stargazer_logins(client, owner, name, token)
+            && let Ok(logins) = fetch_repo_stargazer_logins(client, owner, name, auth_token)
         {
             all_stargazer_logins.extend(logins);
         }
     }
 
-    // Incrementally fetch public profiles for stargazers whose `location` is not yet cached
+    // Incrementally fetch public profiles for uncached stargazers:
+    // only cache HTTP 200 results; abort remaining lookups immediately on rate limit without caching failures.
+    let mut lookups = 0_usize;
     for login in &all_stargazer_logins {
-        if !cached_locations.contains_key(login) {
-            let loc = fetch_user_location(client, login, token).unwrap_or(None);
-            cached_locations.insert(login.clone(), loc);
+        if cached_locations.contains_key(login) {
+            continue;
+        }
+        if lookups >= MAX_NEW_USER_LOCATION_LOOKUPS {
+            break;
+        }
+        lookups += 1;
+        match fetch_user_location(client, login, auth_token) {
+            UserLocationOutcome::Found(loc) => {
+                cached_locations.insert(login.clone(), loc);
+            }
+            UserLocationOutcome::RateLimited => break,
+            UserLocationOutcome::TransientError => {}
         }
     }
 
-    let stars = aggregate_cumulative_series(&per_repo_series, today);
+    let fresh_stars = aggregate_cumulative_series(&per_repo_series, today);
+    let stars = merge_org_stars(existing.map(|h| h.stars.as_slice()), fresh_stars);
     let active_locations: Vec<&str> = all_stargazer_logins
         .iter()
         .filter_map(|login| cached_locations.get(login).and_then(|v| v.as_deref()))
@@ -326,7 +364,7 @@ pub fn fetch_org_history(
     let countries = aggregate_locations(active_locations);
 
     Ok(OrgHistory {
-        org: org_trimmed.to_string(),
+        org: org_name.into_inner(),
         updated_at: today,
         repo_count: repos.len(),
         stars,
@@ -335,7 +373,24 @@ pub fn fetch_org_history(
     })
 }
 
-/// Aggregates multiple cumulative daily series into a single global cumulative series by summing each repo's latest value on or before each date.
+/// Merges an organization's existing archived star history with a freshly aggregated series, preserving points earlier than the fresh window.
+fn merge_org_stars(existing: Option<&[DailyPoint]>, fresh: Vec<DailyPoint>) -> Vec<DailyPoint> {
+    let Some(prev) = existing.filter(|s| !s.is_empty()) else {
+        return fresh;
+    };
+    let Some(first_fresh) = fresh.first().map(|p| p.date) else {
+        return prev.to_vec();
+    };
+    let mut merged: Vec<DailyPoint> = prev
+        .iter()
+        .copied()
+        .filter(|p| p.date < first_fresh)
+        .collect();
+    merged.extend(fresh);
+    merged
+}
+
+/// Aggregates multiple cumulative time series into a single monotonic series by summing each repository's latest value on or before every date.
 #[must_use]
 pub fn aggregate_cumulative_series(
     series_list: &[Vec<DailyPoint>],
@@ -387,21 +442,6 @@ pub fn aggregate_cumulative_series(
     out
 }
 
-fn split_owner_repo(repo: &str) -> Result<(&str, &str)> {
-    let trimmed = repo.trim().trim_matches('/');
-    let Some((owner, name)) = trimmed.split_once('/') else {
-        return Err(Error::InvalidInput(format!(
-            "repository must be in 'owner/repo' format, got '{repo}'"
-        )));
-    };
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return Err(Error::InvalidInput(format!(
-            "repository must be in 'owner/repo' format, got '{repo}'"
-        )));
-    }
-    Ok((owner, name))
-}
-
 fn github_headers<'a>(token: Option<&'a str>, accept: &'a str) -> Vec<(&'a str, String)> {
     let mut headers = vec![
         ("Accept", accept.to_string()),
@@ -430,7 +470,7 @@ fn fetch_repo_meta(
     name: &str,
     token: Option<&str>,
 ) -> Result<RepoMeta> {
-    let url = format!("{GITHUB_API_BASE}/repos/{owner}/{name}");
+    let url = format!("{}/repos/{owner}/{name}", client.github_api_base());
     let resp = call_github(client, &url, token, "application/vnd.github+json")?;
     if resp.status != 200 {
         return Err(Error::http(
@@ -441,7 +481,10 @@ fn fetch_repo_meta(
     serde_json::from_str(&resp.body).map_err(|e| Error::json("GitHub repo metadata", e))
 }
 
-/// Fetches `GET /repos/{owner}/{repo}/stargazers/history` (up to 30 weeks per page, walking backward by page).
+/// Fetches `GET /repos/{owner}/{repo}/stargazers/history` (paginating via `Link: rel="next"` with page-number fallback).
+///
+/// Returns `Ok(None)` when the endpoint is unavailable (`404`/`422`/`204`) or still returns `202 Accepted` after retries,
+/// allowing the caller to fall back cleanly to paginated `/stargazers`.
 fn fetch_star_history_weekly(
     client: &HttpClient,
     owner: &str,
@@ -449,12 +492,18 @@ fn fetch_star_history_weekly(
     token: Option<&str>,
 ) -> Result<Option<WeeklyBuckets>> {
     let mut all_buckets = Vec::new();
-    for page in 1..=100_u32 {
-        let url = format!(
-            "{GITHUB_API_BASE}/repos/{owner}/{name}/stargazers/history?per_page=30&page={page}"
-        );
+    let mut next_url = Some(format!(
+        "{}/repos/{owner}/{name}/stargazers/history?per_page=30&page=1",
+        client.github_api_base()
+    ));
+    let mut page = 1_u32;
+
+    while let Some(url) = next_url.take() {
+        if page > 100 {
+            break;
+        }
         let resp = call_github(client, &url, token, "application/vnd.github+json")?;
-        if resp.status == 404 || resp.status == 422 || resp.status == 204 {
+        if matches!(resp.status, 202 | 204 | 404 | 422) {
             return Ok(None);
         }
         if resp.status != 200 {
@@ -469,14 +518,23 @@ fn fetch_star_history_weekly(
         for b in items {
             all_buckets.push((b.week, b.days));
         }
-        if count < 30 {
+        if count == 0 {
             break;
+        }
+        if let Some(link_next) = resp.link.as_deref().and_then(parse_next_link) {
+            next_url = Some(link_next);
+        } else if count >= 30 {
+            page += 1;
+            next_url = Some(format!(
+                "{}/repos/{owner}/{name}/stargazers/history?per_page=30&page={page}",
+                client.github_api_base()
+            ));
         }
     }
     Ok(Some(all_buckets))
 }
 
-/// Fallback paginated `/stargazers` (`application/vnd.github.star+json`) fetcher used when `/stargazers/history` is unavailable.
+/// Paginated `/stargazers` (`application/vnd.github.star+json`) fallback used when `/stargazers/history` is unavailable.
 fn fetch_stargazers_fallback(
     client: &HttpClient,
     owner: &str,
@@ -488,7 +546,8 @@ fn fetch_stargazers_fallback(
 ) -> Result<Vec<DailyPoint>> {
     let mut daily_gains: BTreeMap<NaiveDate, u64> = BTreeMap::new();
     let mut next_url = Some(format!(
-        "{GITHUB_API_BASE}/repos/{owner}/{name}/stargazers?per_page=100"
+        "{}/repos/{owner}/{name}/stargazers?per_page=100",
+        client.github_api_base()
     ));
     let mut pages = 0_usize;
 
@@ -557,7 +616,8 @@ fn fetch_releases(
 ) -> Result<Vec<ReleaseEvent>> {
     let mut releases = Vec::new();
     let mut next_url = Some(format!(
-        "{GITHUB_API_BASE}/repos/{owner}/{name}/releases?per_page=100"
+        "{}/repos/{owner}/{name}/releases?per_page=100",
+        client.github_api_base()
     ));
 
     while let Some(url) = next_url.take() {
@@ -591,7 +651,7 @@ fn fetch_releases(
         next_url = resp.link.as_deref().and_then(parse_next_link);
     }
 
-    releases.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.tag.cmp(&b.tag)));
+    sort_releases(&mut releases);
     Ok(releases)
 }
 
@@ -603,7 +663,8 @@ fn fetch_releases_from_tags(
 ) -> Result<Vec<ReleaseEvent>> {
     let mut raw_tags: Vec<(String, String)> = Vec::new();
     let mut next_url = Some(format!(
-        "{GITHUB_API_BASE}/repos/{owner}/{name}/tags?per_page=100"
+        "{}/repos/{owner}/{name}/tags?per_page=100",
+        client.github_api_base()
     ));
     let mut pages = 0_usize;
 
@@ -645,7 +706,7 @@ fn fetch_releases_from_tags(
         }
     }
 
-    releases.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.tag.cmp(&b.tag)));
+    sort_releases(&mut releases);
     Ok(releases)
 }
 
@@ -656,7 +717,10 @@ fn fetch_commit_date(
     sha: &str,
     token: Option<&str>,
 ) -> Result<Option<NaiveDate>> {
-    let url = format!("{GITHUB_API_BASE}/repos/{owner}/{name}/commits/{sha}");
+    let url = format!(
+        "{}/repos/{owner}/{name}/commits/{sha}",
+        client.github_api_base()
+    );
     let resp = call_github(client, &url, token, "application/vnd.github+json")?;
     if resp.status == 404 || resp.status == 422 {
         return Ok(None);
@@ -686,7 +750,8 @@ fn fetch_org_public_repos(
 ) -> Result<Vec<OrgRepoItem>> {
     let mut repos = Vec::new();
     let mut next_url = Some(format!(
-        "{GITHUB_API_BASE}/orgs/{org}/repos?type=public&per_page=100"
+        "{}/orgs/{org}/repos?type=public&per_page=100",
+        client.github_api_base()
     ));
 
     while let Some(url) = next_url.take() {
@@ -726,7 +791,8 @@ fn fetch_repo_stargazer_logins(
 ) -> Result<Vec<String>> {
     let mut logins = Vec::new();
     let mut next_url = Some(format!(
-        "{GITHUB_API_BASE}/repos/{owner}/{name}/stargazers?per_page=100"
+        "{}/repos/{owner}/{name}/stargazers?per_page=100",
+        client.github_api_base()
     ));
     let mut pages = 0_usize;
 
@@ -735,18 +801,20 @@ fn fetch_repo_stargazer_logins(
             break;
         }
         pages += 1;
-        let resp = call_github(client, &url, token, "application/vnd.github.star+json")?;
+        let resp = call_github(client, &url, token, "application/vnd.github+json")?;
         if resp.status != 200 {
             break;
         }
-        let items: Vec<StargazerTimestamp> = serde_json::from_str(&resp.body)
+        let items: Vec<StargazerLoginItem> = serde_json::from_str(&resp.body)
             .map_err(|e| Error::json("GitHub org stargazer logins", e))?;
         if items.is_empty() {
             break;
         }
         for item in items {
-            if let Some(u) = item.user {
-                logins.push(u.login);
+            match item {
+                StargazerLoginItem::Direct { login } => logins.push(login),
+                StargazerLoginItem::Wrapped { user: Some(u) } => logins.push(u.login),
+                StargazerLoginItem::Wrapped { user: None } => {}
             }
         }
         next_url = resp.link.as_deref().and_then(parse_next_link);
@@ -758,15 +826,27 @@ fn fetch_user_location(
     client: &HttpClient,
     login: &str,
     token: Option<&str>,
-) -> Result<Option<String>> {
-    let url = format!("{GITHUB_API_BASE}/users/{login}");
-    let resp = call_github(client, &url, token, "application/vnd.github+json")?;
-    if resp.status != 200 {
-        return Ok(None);
+) -> UserLocationOutcome {
+    let url = format!("{}/users/{login}", client.github_api_base());
+    let Ok(resp) = call_github(client, &url, token, "application/vnd.github+json") else {
+        return UserLocationOutcome::TransientError;
+    };
+    if matches!(resp.status, 403 | 429) {
+        return UserLocationOutcome::RateLimited;
     }
-    let profile: GithubUserProfile =
-        serde_json::from_str(&resp.body).map_err(|e| Error::json("GitHub user profile", e))?;
-    Ok(profile.location.filter(|s| !s.trim().is_empty()))
+    if resp.status == 404 {
+        // Deleted or nonexistent users have no public location.
+        return UserLocationOutcome::Found(None);
+    }
+    if resp.status != 200 {
+        return UserLocationOutcome::TransientError;
+    }
+    match serde_json::from_str::<GithubUserProfile>(&resp.body) {
+        Ok(profile) => {
+            UserLocationOutcome::Found(profile.location.filter(|s| !s.trim().is_empty()))
+        }
+        Err(_) => UserLocationOutcome::TransientError,
+    }
 }
 
 fn snippet(body: &str) -> String {

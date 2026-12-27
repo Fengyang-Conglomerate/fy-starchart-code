@@ -1,5 +1,4 @@
-//! Command-line interface (CLI) and end-to-end workflow orchestration (`repo`, `org`, `render`,
-//! `demo`, `init`).
+//! Command-line interface (CLI) and end-to-end workflow orchestration: `repo` / `org` / `render` / `demo` / `init`.
 
 use std::path::PathBuf;
 
@@ -14,11 +13,11 @@ use crate::fetch::custom::load_custom_series;
 use crate::fetch::github::{fetch_org_history, fetch_repo_history_with_source};
 use crate::fetch::npm::fetch_npm_downloads;
 use crate::fetch::pypi::fetch_pypi_downloads;
-use crate::model::{
-    CountryStat, DailyPoint, HistorySnapshot, OrgHistory, ReleaseEvent, RepoHistory, SecondaryKind,
-    SecondarySeries,
-};
+use crate::model::{HistorySnapshot, RepoHistory, SecondaryKind, SecondarySeries};
+use crate::refined::parse_hex_color_for_field;
 use crate::render::{RenderOptions, render_snapshot_batch};
+
+pub use crate::model::{sample_org_history, sample_repo_history};
 
 /// Top-level CLI arguments for `fy-starchart`.
 #[derive(Debug, Parser)]
@@ -33,7 +32,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Supported CLI subcommands.
+/// Supported subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Fetch and render a single repository star history chart (with optional secondary axis).
@@ -48,7 +47,7 @@ pub enum Command {
     Init(InitArgs),
 }
 
-/// CLI value enum for header metric style.
+/// CLI header metric style argument enum.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum HeaderStyleArg {
     /// Native dual-segment pill badges.
@@ -66,7 +65,7 @@ impl From<HeaderStyleArg> for HeaderStyle {
     }
 }
 
-/// CLI value enum for repository release event source.
+/// CLI release event source argument enum.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ReleaseSourceArg {
     /// Use published GitHub Releases only (default).
@@ -84,7 +83,7 @@ impl From<ReleaseSourceArg> for ReleaseSource {
     }
 }
 
-/// CLI value enum for secondary axis provider.
+/// CLI secondary axis provider argument enum.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum SecondaryKindArg {
     /// Disable secondary axis (stars only).
@@ -111,7 +110,7 @@ impl From<SecondaryKindArg> for SecondaryKind {
     }
 }
 
-/// CLI value enum for chart theme.
+/// CLI theme argument enum.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ThemeArg {
     /// GitHub dark theme (`#0d1117`).
@@ -129,7 +128,7 @@ impl From<ThemeArg> for Theme {
     }
 }
 
-/// CLI value enum for output language.
+/// CLI language argument enum.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum LangArg {
     /// English (`en`).
@@ -148,7 +147,7 @@ impl From<LangArg> for Lang {
     }
 }
 
-/// Shared rendering options across subcommands.
+/// Shared rendering arguments.
 #[derive(Debug, Args)]
 pub struct CommonRenderArgs {
     /// Optional TOML config file (e.g. `fy-starchart.toml`).
@@ -170,8 +169,11 @@ pub struct CommonRenderArgs {
     #[arg(long)]
     pub header_style: Option<HeaderStyleArg>,
     /// Disable pure CSS `@keyframes` animations (render static SVGs).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "animate")]
     pub no_animate: bool,
+    /// Explicitly enable pure CSS `@keyframes` animations (overrides `no_animate = true` in config).
+    #[arg(long, conflicts_with = "no_animate")]
+    pub animate: bool,
     /// Maximum number of release pills placed in the top release track.
     #[arg(long)]
     pub max_release_tags: Option<usize>,
@@ -272,7 +274,7 @@ pub struct DemoArgs {
     pub no_animate: bool,
 }
 
-/// Arguments for the `init` subcommand.
+/// Arguments for the `init` configuration template subcommand.
 #[derive(Debug, Args)]
 pub struct InitArgs {
     /// Destination path for starter config file.
@@ -283,15 +285,26 @@ pub struct InitArgs {
     pub force: bool,
 }
 
-/// Execute a parsed CLI command.
+/// Executes a parsed CLI command.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if config loading, data fetching, or SVG rendering fails.
+/// Returns [`Error`] if config parsing, network fetching, or SVG rendering fails.
 pub fn run(cli: Cli) -> Result<()> {
+    run_with_client(cli, &HttpClient::new(None))
+}
+
+/// Executes a parsed CLI command using a custom [`HttpClient`] (supporting custom API base URLs and backoff settings).
+///
+/// If `user_agent` is explicitly specified via CLI arguments or config file, it overrides the client's `User-Agent` while preserving endpoints and retry backoff settings.
+///
+/// # Errors
+///
+/// Returns [`Error`] if config parsing, network fetching, or SVG rendering fails.
+pub fn run_with_client(cli: Cli, base_client: &HttpClient) -> Result<()> {
     match cli.command {
-        Command::Repo(args) => run_repo(&args),
-        Command::Org(args) => run_org(args),
+        Command::Repo(args) => run_repo(&args, base_client),
+        Command::Org(args) => run_org(&args, base_client),
         Command::Render(args) => run_render(&args),
         Command::Demo(args) => run_demo(&args),
         Command::Init(args) => run_init(&args),
@@ -317,6 +330,16 @@ fn load_optional_config(path: Option<&PathBuf>) -> Result<FileConfig> {
     }
 }
 
+fn dedup_preserve_order<T: Eq + Copy>(items: Vec<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 fn resolve_render_params(
     cfg: &FileConfig,
     common: &CommonRenderArgs,
@@ -333,46 +356,50 @@ fn resolve_render_params(
         .or_else(|| cfg.file_prefix.clone())
         .unwrap_or_else(|| default_prefix.to_string());
 
-    let langs: Vec<Lang> = if !common.langs.is_empty() {
+    let raw_langs: Vec<Lang> = if !common.langs.is_empty() {
         common.langs.iter().copied().map(Lang::from).collect()
     } else if !cfg.langs.is_empty() {
         cfg.langs.clone()
     } else {
         vec![Lang::En, Lang::ZhCn]
     };
+    let langs = dedup_preserve_order(raw_langs);
 
-    let themes: Vec<Theme> = if !common.themes.is_empty() {
+    let raw_themes: Vec<Theme> = if !common.themes.is_empty() {
         common.themes.iter().copied().map(Theme::from).collect()
     } else if !cfg.themes.is_empty() {
         cfg.themes.clone()
     } else {
         vec![Theme::Dark, Theme::Light]
     };
+    let themes = dedup_preserve_order(raw_themes);
 
     let colors = ColorOverrides {
-        dark_primary: common
-            .dark_primary
-            .clone()
-            .or_else(|| cfg.colors.dark_primary.clone()),
-        light_primary: common
-            .light_primary
-            .clone()
-            .or_else(|| cfg.colors.light_primary.clone()),
-        dark_secondary: common
-            .dark_secondary
-            .clone()
-            .or_else(|| cfg.colors.dark_secondary.clone()),
-        light_secondary: common
-            .light_secondary
-            .clone()
-            .or_else(|| cfg.colors.light_secondary.clone()),
+        dark_primary: match &common.dark_primary {
+            Some(s) => Some(parse_hex_color_for_field("colors.dark_primary", s)?),
+            None => cfg.colors.dark_primary.clone(),
+        },
+        light_primary: match &common.light_primary {
+            Some(s) => Some(parse_hex_color_for_field("colors.light_primary", s)?),
+            None => cfg.colors.light_primary.clone(),
+        },
+        dark_secondary: match &common.dark_secondary {
+            Some(s) => Some(parse_hex_color_for_field("colors.dark_secondary", s)?),
+            None => cfg.colors.dark_secondary.clone(),
+        },
+        light_secondary: match &common.light_secondary {
+            Some(s) => Some(parse_hex_color_for_field("colors.light_secondary", s)?),
+            None => cfg.colors.light_secondary.clone(),
+        },
     };
 
-    let check_cfg = FileConfig {
-        colors: colors.clone(),
-        ..FileConfig::default()
+    let no_animate = if common.no_animate {
+        true
+    } else if common.animate {
+        false
+    } else {
+        cfg.no_animate
     };
-    check_cfg.validate()?;
 
     let options = RenderOptions {
         header_style: common
@@ -380,7 +407,7 @@ fn resolve_render_params(
             .map(HeaderStyle::from)
             .or(cfg.header_style)
             .unwrap_or_default(),
-        no_animate: common.no_animate || cfg.no_animate,
+        no_animate,
         max_release_tags: common
             .max_release_tags
             .or(cfg.max_release_tags)
@@ -450,7 +477,7 @@ fn fetch_optional_secondary(
     }
 }
 
-fn run_repo(args: &RepoArgs) -> Result<()> {
+fn run_repo(args: &RepoArgs, base_client: &HttpClient) -> Result<()> {
     let cfg = load_optional_config(args.render.config.as_ref())?;
     let repo = args
         .repo
@@ -465,9 +492,9 @@ fn run_repo(args: &RepoArgs) -> Result<()> {
 
     let resolved = resolve_render_params(&cfg, &args.render, "star-chart")?;
     let ua = args.user_agent.as_deref().or(cfg.user_agent.as_deref());
-    let client = HttpClient::new(ua);
+    let client = base_client.clone().with_user_agent(ua);
 
-    // Load existing snapshot if present so earlier archived history is preserved
+    // Load any existing history snapshot first to incrementally preserve earlier archived points
     let existing_repo = if history_path.exists() {
         match HistorySnapshot::load(&history_path)? {
             HistorySnapshot::Repo(r) => Some(r),
@@ -492,7 +519,7 @@ fn run_repo(args: &RepoArgs) -> Result<()> {
 
     let merged = match existing_repo {
         Some(mut prev) => {
-            prev.merge_with(fetched);
+            prev.try_merge_with(fetched)?;
             prev
         }
         None => fetched,
@@ -518,14 +545,16 @@ fn run_repo(args: &RepoArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_org(args: OrgArgs) -> Result<()> {
+fn run_org(args: &OrgArgs, base_client: &HttpClient) -> Result<()> {
     let cfg = load_optional_config(args.render.config.as_ref())?;
     let org = args
         .org
+        .clone()
         .or_else(|| cfg.org.clone())
         .ok_or_else(|| Error::InvalidInput("missing required --org <ORG>".into()))?;
     let history_path = args
         .history
+        .clone()
         .or_else(|| cfg.history.clone())
         .unwrap_or_else(|| PathBuf::from("data/org-history.json"));
 
@@ -552,7 +581,7 @@ fn run_org(args: OrgArgs) -> Result<()> {
     };
 
     let ua = args.user_agent.as_deref().or(cfg.user_agent.as_deref());
-    let client = HttpClient::new(ua);
+    let client = base_client.clone().with_user_agent(ua);
 
     let org_hist = fetch_org_history(
         &client,
@@ -688,155 +717,12 @@ packages = ["fy-refine", "fy-refine-core", "fy-refine-macro"]
 # dark_secondary = "#3fb950"
 # light_secondary = "#2e7d32"
 "##;
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
     std::fs::write(&args.output, template).map_err(|e| Error::io(&args.output, e))?;
     eprintln!("Wrote starter configuration to {}", args.output.display());
     Ok(())
-}
-
-/// Build an 80-release sample repository dataset for offline demos and visual verification.
-#[must_use]
-pub fn sample_repo_history(with_crates: bool) -> RepoHistory {
-    let origin_date =
-        NaiveDate::from_ymd(2025, 7, 1).unwrap_or_else(|_| NaiveDate::from_unix_days(20_270));
-    let star_vals: [u64; 16] = [
-        12, 28, 45, 76, 130, 195, 240, 310, 420, 560, 690, 810, 960, 1120, 1280, 1420,
-    ];
-    let dl_vals: [u64; 16] = [
-        800, 1900, 3600, 6200, 9800, 14200, 19600, 26100, 33400, 41500, 49200, 56800, 64200, 71100,
-        77800, 84200,
-    ];
-
-    let stars: Vec<DailyPoint> = star_vals
-        .iter()
-        .enumerate()
-        .map(|(i, &value)| DailyPoint {
-            date: origin_date.add_days(i64::try_from(i).unwrap_or(0) * 35),
-            value,
-        })
-        .collect();
-
-    let end_date = stars.last().map_or(origin_date, |p| p.date);
-    let total_days = end_date.days_since(origin_date);
-
-    // Synthesize 80 realistic SemVer releases to exercise the three-tier funnel and NMS overlap avoidance
-    let mut releases = Vec::with_capacity(80);
-    let mut major = 0_u64;
-    let mut minor = 1_u64;
-    let mut patch = 0_u64;
-    for i in 0..80_usize {
-        let ratio = 0.04 + ((i as f64) / 79.0) * 0.91;
-        let date = origin_date.add_days((ratio * (total_days as f64)).round() as i64);
-        if i == 0 {
-            major = 0;
-            minor = 1;
-            patch = 0;
-        } else if i == 54 {
-            major = 1;
-            minor = 0;
-            patch = 0;
-        } else if i == 72 {
-            major = 2;
-            minor = 0;
-            patch = 0;
-        } else if i % 8 == 0 {
-            minor += 1;
-            patch = 0;
-        } else {
-            patch += 1;
-        }
-        releases.push(ReleaseEvent {
-            tag: format!("v{major}.{minor}.{patch}"),
-            date,
-            prerelease: false,
-        });
-    }
-
-    let secondary = with_crates.then(|| SecondarySeries {
-        kind: SecondaryKind::Crates,
-        label_en: None,
-        label_zh: None,
-        points: dl_vals
-            .iter()
-            .enumerate()
-            .map(|(i, &value)| DailyPoint {
-                date: origin_date.add_days(i64::try_from(i).unwrap_or(0) * 35),
-                value,
-            })
-            .collect(),
-    });
-
-    RepoHistory {
-        repo: "Fengyang-Conglomerate/fy-refine-code".to_string(),
-        updated_at: end_date,
-        stars,
-        releases,
-        secondary,
-    }
-}
-
-/// Build a sample organization overview board dataset for offline demos and visual verification.
-#[must_use]
-pub fn sample_org_history() -> OrgHistory {
-    let origin_date =
-        NaiveDate::from_ymd(2025, 7, 1).unwrap_or_else(|_| NaiveDate::from_unix_days(20_270));
-    let vals: [u64; 14] = [
-        85, 160, 270, 410, 620, 890, 1180, 1520, 1980, 2450, 3020, 3680, 4390, 5120,
-    ];
-    let stars: Vec<DailyPoint> = vals
-        .iter()
-        .enumerate()
-        .map(|(i, &value)| DailyPoint {
-            date: origin_date.add_days(i64::try_from(i).unwrap_or(0) * 40),
-            value,
-        })
-        .collect();
-    let end_date = stars.last().map_or(origin_date, |p| p.date);
-
-    let countries = vec![
-        CountryStat {
-            code: "CN".into(),
-            count: 380,
-        },
-        CountryStat {
-            code: "US".into(),
-            count: 240,
-        },
-        CountryStat {
-            code: "DE".into(),
-            count: 110,
-        },
-        CountryStat {
-            code: "JP".into(),
-            count: 90,
-        },
-        CountryStat {
-            code: "SG".into(),
-            count: 60,
-        },
-        CountryStat {
-            code: "GB".into(),
-            count: 55,
-        },
-        CountryStat {
-            code: "FR".into(),
-            count: 35,
-        },
-        CountryStat {
-            code: "AU".into(),
-            count: 20,
-        },
-        CountryStat {
-            code: "BR".into(),
-            count: 10,
-        },
-    ];
-
-    OrgHistory {
-        org: "Fengyang-Conglomerate".to_string(),
-        updated_at: end_date,
-        repo_count: 12,
-        stars,
-        countries,
-        user_locations: std::collections::BTreeMap::new(),
-    }
 }

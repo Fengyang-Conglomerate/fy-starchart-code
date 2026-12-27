@@ -28,6 +28,26 @@
 
 ---
 
+## 安装与集成方式
+
+### 安装 CLI 工具
+
+```bash
+cargo install fy-starchart
+```
+
+### 作为 Rust 库依赖引入
+
+默认开启 `cli` 与 `fetch` 特性；若仅需纯离线排版与 SVG 渲染引擎（零 `clap`/`ureq`/`rustls` 网络依赖），可关闭默认特性：
+
+```toml
+[dependencies]
+# 纯离线排版与 SVG 渲染引擎
+fy-starchart = { version = "0.2", default-features = false }
+```
+
+---
+
 ## 快速上手
 
 ### 1. 本地离线预览（无需 Token）
@@ -119,7 +139,7 @@ jobs:
           fi
 
       - name: Generate star history charts
-        uses: Fengyang-Conglomerate/fy-starchart-code@v0.1.2
+        uses: Fengyang-Conglomerate/fy-starchart-code@v0.2.0
         with:
           mode: repo
           secondary: crates
@@ -137,6 +157,82 @@ jobs:
 ```
 
 > 也可在仓库提交声明式 `fy-starchart.toml`，在 `with:` 中仅传 `config: fy-starchart.toml`（显式传入的其他输入项将按需覆盖配置文件对应字段）；组织主页双联看板仅需将 `mode` 设为 `org` 并传入具备本组织公开信息只读权限的 PAT 即可。
+
+---
+
+## 配置与接口参考
+
+### 1. `fy-starchart.toml` 字段清单
+
+配置生效优先级严格遵循 **`CLI 参数 > fy-starchart.toml > 内置默认值`**（其中 `--animate` 可在命令行反向覆盖配置文件中的 `no_animate = true`）：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `repo` | `string` | — | 单仓库目标标识，须满足 `owner/repo` 格式 |
+| `org` | `string` | — | 组织看板目标名称 |
+| `exclude_repos` | `string[]` | `[]` | 组织模式下排除的仓库名（支持仓库名或 `owner/repo`，忽略大小写） |
+| `history` | `path` | `data/history.json` / `data/org-history.json` | 增量历史快照 JSON 文件路径 |
+| `output_dir` | `path` | `charts` | SVG 输出目录 |
+| `file_prefix` | `string` | `star-chart` / `org-overview` | 输出文件名前缀，生成 `<prefix>.<lang>.<theme>.svg` |
+| `themes` | `string[]` | `["dark", "light"]` | 输出主题列表，可选 `dark` / `light` |
+| `langs` | `string[]` | `["en", "zh-CN"]` | 输出语言列表，可选 `en` / `zh-CN`（别名 `zh`） |
+| `header_style` | `string` | `"badges"` | 顶栏风格：`badges`（原生双段药丸徽章）或 `legend`（极简线条图例） |
+| `no_animate` | `bool` | `false` | 设为 `true` 时不注入 `<style>` 动效，输出纯静态终态 SVG |
+| `max_release_tags` | `usize` | `6` | 顶栏最多展示的精选 Release 标签数，设为 `0` 可隐藏顶栏标签药丸 |
+| `release_source` | `string` | `"releases"` | 版本来源：`releases`（正式 GitHub Releases）或 `tags`（SemVer Git Tags） |
+| `user_agent` | `string` | 内置版本标识 | 自定义 HTTP `User-Agent`（请求 `crates.io` 建议附带联系方式） |
+| `secondary.kind` | `string` | `"none"` | 第二轴来源：`none` / `crates` / `npm` / `pypi` / `custom` |
+| `secondary.packages` | `string[]` | `[]` | `crates`、`npm`、`pypi` 的包名列表（均支持多包聚合） |
+| `secondary.custom_file` | `path` | — | `secondary.kind = "custom"` 时的本地 JSON/CSV 路径 |
+| `secondary.label_en` / `label_zh` | `string` | 按包源自动生成 | 可选第二轴自定义英文 / 中文徽章标签 |
+| `colors.dark_primary` / `light_primary` | `#RGB` / `#RRGGBB` | 琥珀金 | 可选深/浅色模式主色覆写（经 `fy-refine` 静态色值校验） |
+| `colors.dark_secondary` / `light_secondary` | `#RGB` / `#RRGGBB` | 森林绿 | 可选深/浅色模式辅色覆写 |
+
+### 2. Composite Action 输入参数
+
+所有留空的可选参数均自动回退至 `fy-starchart.toml` 或 CLI 默认值：
+
+| 输入名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `mode` | `repo` | 运行模式，严格校验仅允许 `repo` 或 `org` |
+| `target` | 自动推断 | 目标 `owner/repo` 或组织名；留空且未传 `config` 时取当前仓库/组织 |
+| `config` | `""` | 可选 `fy-starchart.toml` 路径 |
+| `secondary` / `packages` / `custom-file` | `""` | 第二轴类型、逗号分隔包名或自定义时序文件路径 |
+| `secondary-label-en` / `secondary-label-zh` | `""` | 第二轴自定义英/中文标签 |
+| `exclude-repos` | `""` | 组织模式下逗号分隔的排除仓库列表 |
+| `langs` / `themes` / `header-style` | `""` | 语言、主题与顶栏样式覆写 |
+| `no-animate` | `""` | `true` 禁用动效，`false` 显式开启动效 |
+| `max-release-tags` / `release-source` | `""` | 顶栏 Release 标签数量上限（允许 `0`）与版本数据源（`releases` / `tags`） |
+| `dark-primary` / `light-primary` / `dark-secondary` / `light-secondary` | `""` | 品牌主/辅色覆写（`#RGB` 或 `#RRGGBB`） |
+| `output-dir` / `history-path` / `file-prefix` | `""` | 输出目录、增量快照路径与 SVG 文件名前缀 |
+| `token` | `github.token` | GitHub API Token（组织地理统计建议传入组织只读 PAT） |
+| `user-agent` / `rust-toolchain` | `""` / `stable` | 自定义 HTTP `User-Agent` 与编译用 Rust 工具链 |
+
+### 3. 自定义第二轴数据格式（`--secondary custom`）
+
+本地自定义时序文件自动识别 UTF-8 BOM、JSON 与 CSV 三种写法：
+
+```json
+// 写法 A：JSON 裸数组
+[
+  { "date": "2026-01-01", "value": 120 },
+  { "date": "2026-02-01", "value": 480 }
+]
+
+// 写法 B：JSON 对象包装
+{ "points": [{ "date": "2026-01-01", "value": 120 }] }
+```
+
+```csv
+# 写法 C：CSV（支持 # 注释行、空行与可选 date,value 表头）
+date,value
+2026-01-01,120
+2026-02-01,480
+```
+
+### 4. 增量快照 Schema（`history.json` / `org-history.json`）
+
+快照文件通过顶层 `"schema"` 字段区分单仓库（`"repo"`）与组织看板（`"org"`），可直接交给 `fy-starchart render --input <snapshot.json>` 完全离线重渲染，且 `CountryStat.code` 严格遵循两位大写 ISO 3166-1 alpha-2 代码（如 `"CN"`、`"US"`）。
 
 ---
 

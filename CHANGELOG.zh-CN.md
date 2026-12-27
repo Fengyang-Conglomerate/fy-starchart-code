@@ -4,6 +4,31 @@
 
 本文件记录 `fy-starchart` 各版本的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] - 2026-12-27
+
+### 破坏性变更
+
+- **领域精化类型边界**：`ColorOverrides` 的四个颜色字段改为 `Option<HexColor>`，`CountryStat::code` 改为经 `fy-refine` 静态证明的 `CountryCode`；新增 `refined` 模块公开 `HexColor` / `CountryCode` / `RepoId` / `TrimmedName` / `NonEmptyPoints` 及其规则与解析入口。
+- **离线地理区域返回精度提升**：`geo::world_map::country_to_region` 返回值由 `MapRegion` 改为 `Option<MapRegion>`，未知国家码不再被静默归入亚洲。
+
+### 新增
+
+- **基于 `fy-refine 0.3` 的白盒零 `unsafe` 精化边界**：采用 `EqByte` / `NeByte`、`SplitOnceByte`、`IsTrimmed`（`O(1)` 首尾空白检查）、`Subset::{first_inner, last_inner}`（零越界非空切片访问）与 DST 零重检 `ToOwned` 实现 `HexColor`（`#RGB`/`#RRGGBB`，根除库 API 级 SVG 属性注入）、`CountryCode`（ISO 3166-1 alpha-2）、`RepoId`（`owner/repo` 单遍切分防路径穿越）、`TrimmedName` 与 `NonEmptyPoints`，并附带面向终端用户的自然英文错误映射。
+- **特性门控解耦**：新增 `cli` 与 `fetch` 可选 Cargo 特性（默认全开）；下游库可通过 `default-features = false` 获得纯离线排版与 SVG 渲染引擎，零 `clap`/`ureq`/`rustls` 依赖。
+- **HTTP 客户端可注入端点与退避策略**：为 `HttpClient` 新增 API 根地址与退避时长配置方法及 `cli::run_with_client`，支持 GitHub Enterprise Server / 镜像源及纯本地标准库 HTTP/1.1 端到端测试。
+- **CLI 与 Action 完善**：新增 `--animate` 覆写开关（可反向覆盖配置文件 `no_animate = true`）、`action.yml` 补全全部常用渲染/颜色/组织排除参数并严格校验 `mode`；`release.yml` 复用 `star-history.yml`（`workflow_call`）消除工作流脚本重复。
+
+### 修复
+
+- **组织采集与缓存健壮性**：修复空白 `GITHUB_TOKEN` 被误判为已认证触发限流、缺失周统计的仓库未回退 `/stargazers` 分页、`existing.stars` 历史未保留以及限流/瞬态故障永久污染 `user_locations` 缓存的问题，并增设单次新增用户资料查询上限。
+- **单仓采集与合并语义**：修复 `/stargazers/history` 202 耗尽未触发 `/stargazers` 回退、npm 早年分段 404 提前中断丢弃后续年份下载量、纯空白包名列表静默返回 0、CSV 前置注释导致表头跳过失效及未剥离 UTF-8 BOM 的问题；`RepoHistory::try_merge_with` 校验仓库身份一致、支持 `--secondary none` 显式关闭第二轴并清理已删除的 Release。
+- **排版、渲染、日期与地理准确性**：坐标轴与里程碑改取全序列真实峰值（避免非单调回落或自定义曲线削顶）；同日 Release 按 `SemVer` 数值排序并纳入时间域边界、支持 `--max-release-tags 0`；日期解析严格校验 ASCII 数字与 ISO 分隔符；离线地理词典对英文子串强制词边界（消除 `"Indiana"` 误判印度等假阳性）且 `country_to_region` 返回 `Option<MapRegion>` 不再将未知代码误归亚洲；组织看板支持超长名称截断、未排序国家防御与按真实占比绘制 Top 2 进度条。
+
+### 文档与测试
+
+- 为库公开入口补充可运行 Rustdoc 示例（Doc-tests），完善 `README.md` 安装方式、`fy-starchart.toml` 字段清单、Action 输入表与自定义 CSV/JSON 格式参考。
+- 补齐采集层、CLI 端到端、二进制入口、精化类型与边界回归测试，行覆盖率提升至 95%+。
+
 ## [0.1.2] - 2026-12-26
 
 ### 修复

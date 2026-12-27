@@ -1,12 +1,24 @@
 //! Offline country/region and major city dictionary mapping public GitHub user `location` strings to ISO 3166-1 alpha-2 codes.
 //!
-//! Hand-curated from general geographic knowledge and ISO 3166-1 standard codes, with no third-party restricted-license database dependencies.
+//! Hand-curated from public geographic knowledge and ISO 3166-1 standard codes with no restricted third-party database dependencies.
 
-/// Resolves a public GitHub user `location` string to an ISO 3166-1 alpha-2 country/region code.
+use crate::refined::CountryCodeStr;
+
+/// Resolves a GitHub user's public `location` text into a statically verified `fy-refine` ISO 3166-1 alpha-2 code slice.
 ///
-/// Uses two-stage matching:
-/// 1. Exact matching on comma/slash-delimited segments from right to left (matching trailing country/state suffixes first to avoid city ambiguity, e.g., `"London, Canada"` -> `CA`);
-/// 2. Substring dictionary fallback on the normalized full string (supporting multilingual and unpunctuated inputs such as `"San Francisco Bay Area"`).
+/// Resolution uses a two-stage matcher:
+/// 1. Exact matching on segments split by commas/slashes from right to left (country/state suffix first, avoiding city ambiguity such as `"London, Canada"` -> `CA`).
+/// 2. Substring matching across the normalized string (ASCII rules enforce word boundaries so `"Indiana"` does not match `"india"`, while non-ASCII/CJK terms allow direct substring matching).
+#[must_use]
+pub fn resolve_country_code(raw: &str) -> Option<&'static CountryCodeStr> {
+    resolve_iso2(raw).and_then(|code| CountryCodeStr::try_from_ref(code).ok())
+}
+
+/// Resolves a GitHub user's public `location` text into an ISO 3166-1 alpha-2 two-letter country/region code.
+///
+/// Resolution uses a two-stage matcher:
+/// 1. Exact matching on segments split by commas/slashes from right to left (country/state suffix first, avoiding city ambiguity such as `"London, Canada"` -> `CA`).
+/// 2. Substring matching across the normalized string (ASCII rules enforce word boundaries, while non-ASCII/CJK terms allow direct substring matching).
 #[must_use]
 pub fn resolve_iso2(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
@@ -15,7 +27,7 @@ pub fn resolve_iso2(raw: &str) -> Option<&'static str> {
     }
     let lower = trimmed.to_lowercase();
 
-    // Stage 1: exact right-to-left match on common delimiters (country or state/province usually appears on the right)
+    // Stage 1: exact match on delimiter-split segments from right to left (country or state/province usually appears last).
     let segments: Vec<&str> = lower
         .split([',', '/', '|', ';', '·', '，', '、'])
         .map(str::trim)
@@ -23,7 +35,7 @@ pub fn resolve_iso2(raw: &str) -> Option<&'static str> {
         .collect();
 
     for (idx, seg) in segments.iter().enumerate().rev() {
-        // Disambiguate "<US city>, CA" as California (US) rather than Canada (e.g., "San Francisco, CA")
+        // Disambiguation: `CA` in `<US city>, CA` refers to California rather than Canada (e.g. "San Francisco, CA").
         if *seg == "ca"
             && idx > 0
             && segments[..idx]
@@ -42,9 +54,9 @@ pub fn resolve_iso2(raw: &str) -> Option<&'static str> {
         }
     }
 
-    // Stage 2: full-string keyword fallback (CJK and multi-word full names first to avoid short-token false positives)
+    // Stage 2: whole-string keyword matching (ASCII rules enforce word boundaries so "Indiana" never matches "india").
     for &(needle, code) in SUBSTRING_RULES {
-        if lower.contains(needle) {
+        if matches_substring_rule(&lower, needle) {
             return Some(code);
         }
     }
@@ -52,7 +64,28 @@ pub fn resolve_iso2(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// Exact matching for country full names, ISO alpha-2/alpha-3 codes, and common aliases.
+/// Matches a whole-string keyword rule: ASCII terms require non-alphabetic boundaries, while non-ASCII/CJK terms match directly as substrings.
+fn matches_substring_rule(haystack: &str, needle: &str) -> bool {
+    if !needle.is_ascii() {
+        return haystack.contains(needle);
+    }
+    let bytes = haystack.as_bytes();
+    let needle_len = needle.len();
+    let mut start = 0_usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle_len;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphabetic();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Exact matcher for country/region full names, ISO alpha-2/alpha-3 codes, and common aliases.
 fn exact_country_or_region(seg: &str) -> Option<&'static str> {
     match seg {
         "cn"
@@ -111,6 +144,7 @@ fn exact_country_or_region(seg: &str) -> Option<&'static str> {
         "ar" | "arg" | "argentina" | "阿根廷" => Some("AR"),
         "cl" | "chl" | "chile" | "智利" => Some("CL"),
         "co" | "col" | "colombia" | "哥伦比亚" => Some("CO"),
+        "cr" | "cri" | "costa rica" | "哥斯达黎加" => Some("CR"),
         "id" | "idn" | "indonesia" | "印度尼西亚" | "印尼" => Some("ID"),
         "vn" | "vnm" | "vietnam" | "viet nam" | "越南" => Some("VN"),
         "th" | "tha" | "thailand" | "泰国" => Some("TH"),
@@ -126,7 +160,7 @@ fn exact_country_or_region(seg: &str) -> Option<&'static str> {
     }
 }
 
-/// Exact matching for major cities and state/province abbreviations.
+/// Exact matcher for major cities and state/province abbreviations.
 fn exact_city_or_subdivision(seg: &str) -> Option<&'static str> {
     match seg {
         // Major Chinese cities and provinces
@@ -145,9 +179,11 @@ fn exact_city_or_subdivision(seg: &str) -> Option<&'static str> {
         | "san jose" | "los angeles" | "la" | "seattle" | "new york" | "new york city" | "nyc"
         | "boston" | "austin" | "chicago" | "denver" | "portland" | "atlanta" | "miami"
         | "washington dc" | "washington d.c." | "california" | "texas" | "washington"
-        | "massachusetts" | "illinois" | "colorado" | "florida" | "virginia" | "oregon" | "ny"
-        | "wa" | "tx" | "ma" | "il" | "co" | "fl" | "va" | "pa" | "oh" | "nc" | "ga" | "旧金山"
-        | "纽约" | "西雅图" | "洛杉矶" | "硅谷" | "波士顿" => Some("US"),
+        | "massachusetts" | "illinois" | "indiana" | "indianapolis" | "colorado" | "florida"
+        | "virginia" | "oregon" | "ny" | "wa" | "tx" | "ma" | "il" | "co" | "fl" | "va" | "pa"
+        | "oh" | "nc" | "ga" | "旧金山" | "纽约" | "西雅图" | "洛杉矶" | "硅谷" | "波士顿" => {
+            Some("US")
+        }
         // Canada
         "toronto" | "vancouver" | "montreal" | "montréal" | "ottawa" | "waterloo" | "calgary"
         | "ontario" | "quebec" | "british columbia" | "多伦多" | "温哥华" => Some("CA"),
@@ -211,7 +247,7 @@ fn exact_city_or_subdivision(seg: &str) -> Option<&'static str> {
     }
 }
 
-/// Fallback full-string substring rules (longer phrases and CJK names first to cover unpunctuated forms such as `"San Francisco Bay Area"`).
+/// Fallback whole-string substring table (longer terms and CJK entries first, covering comma-free inputs such as `"San Francisco Bay Area"` or joined CJK city/country names).
 const SUBSTRING_RULES: &[(&str, &str)] = &[
     ("中国", "CN"),
     ("北京", "CN"),
