@@ -1,10 +1,14 @@
 {
   "schema": "repo",
   "repo": "Fengyang-Conglomerate/fy-starchart-code",
-  "updated_at": "2026-12-26",
+  "updated_at": "2026-12-27",
   "stars": [
     {
       "date": "2026-12-26",
+      "value": 0
+    },
+    {
+      "date": "2026-12-27",
       "value": 0
     }
   ],
@@ -23,6 +27,11 @@
       "tag": "v0.1.2",
       "date": "2026-12-26",
       "prerelease": false
+    },
+    {
+      "tag": "v0.2.0",
+      "date": "2026-12-27",
+      "prerelease": false
     }
   ],
   "secondary": {
@@ -30,7 +39,7 @@
     "points": [
       {
         "date": "2026-12-26",
-        "value": 2
+        "value": 3
       }
     ]
   }
