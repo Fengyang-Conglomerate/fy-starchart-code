@@ -1,0 +1,25 @@
+schema = "repo"
+schema_version = 1
+repo = "Fengyang-Conglomerate/fy-starchart-code"
+updated_at = "2026-12-27"
+
+stars = [
+  { date = "2026-12-26", value = 1 },
+  { date = "2026-12-27", value = 1 },
+]
+
+releases = [
+  { tag = "v0.1.0", date = "2026-12-26", prerelease = false },
+  { tag = "v0.1.1", date = "2026-12-26", prerelease = false },
+  { tag = "v0.1.2", date = "2026-12-26", prerelease = false },
+  { tag = "v0.2.0", date = "2026-12-27", prerelease = false },
+  { tag = "v0.3.0", date = "2026-12-27", prerelease = false },
+]
+
+[secondary]
+kind = "crates"
+packages = ["fy-starchart"]
+points = [
+  { date = "2026-12-26", value = 3 },
+  { date = "2026-12-27", value = 4 },
+]
