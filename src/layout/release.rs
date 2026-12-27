@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::date::NaiveDate;
 use crate::layout::text::estimate_text_width;
-use crate::model::{DailyPoint, ReleaseEvent};
+use crate::model::{DailyPoint, ReleaseEvent, normalize_daily_series};
 
 /// Structured version number parsed via `SemVer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,11 +156,8 @@ pub fn select_releases(
     let mut sorted: Vec<&ReleaseEvent> = releases.iter().collect();
     sorted.sort_by(|a, b| cmp_release_event(a, b));
 
-    // Ensure stars are sorted by date for binary search and use the true peak value to handle non-monotonic series.
-    let mut ordered_stars: Vec<DailyPoint> = stars.to_vec();
-    if !ordered_stars.windows(2).all(|w| w[0].date <= w[1].date) {
-        ordered_stars.sort_by_key(|p| p.date);
-    }
+    // Normalize stars to strictly ascending unique dates so binary-search inflection and peak lookups are accurate.
+    let ordered_stars = normalize_daily_series(stars);
 
     let total_days = max_date.days_since(min_date).max(1) as f64;
     let max_stars = ordered_stars
@@ -174,7 +171,8 @@ pub fn select_releases(
     let mut all_ticks = Vec::with_capacity(total_count);
     let mut candidates = Vec::with_capacity(total_count);
 
-    let mut prev_stable: Option<SemVer> = None;
+    // Track the highest stable version monotonically so LTS backports do not trigger false major-version jumps.
+    let mut max_stable: Option<SemVer> = None;
 
     for (idx, rel) in sorted.iter().enumerate() {
         // For single-day timelines (day-one repos), align releases to the right edge alongside the data point.
@@ -196,9 +194,9 @@ pub fn select_releases(
         } else if is_prerelease {
             3
         } else if let Some(ver) = parsed {
-            match prev_stable {
-                Some(prev) if ver.major > prev.major => 1,
-                Some(prev) if ver.major == prev.major && ver.minor > prev.minor => 2,
+            match max_stable {
+                Some(best) if ver.major > best.major => 1,
+                Some(best) if ver.major == best.major && ver.minor > best.minor => 2,
                 None => 1,
                 _ => 3,
             }
@@ -209,8 +207,9 @@ pub fn select_releases(
 
         if let Some(ver) = parsed
             && !is_prerelease
+            && max_stable.is_none_or(|best| ver.sort_key() > best.sort_key())
         {
-            prev_stable = Some(ver);
+            max_stable = Some(ver);
         }
 
         // Compute the 14-day post-release star growth spike as a scoring boost.

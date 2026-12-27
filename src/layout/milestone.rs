@@ -2,6 +2,7 @@
 
 use crate::layout::nice::fmt_num;
 use crate::layout::text::estimate_text_width;
+use crate::refined::svg_coord;
 
 /// Geometric specification for a milestone pill placed along the star curve.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,15 +117,22 @@ pub fn place_milestones(
         if idx == 0 {
             continue;
         }
-        let (px, py, _) = points[idx];
+        let (raw_x, raw_y, _) = points[idx];
+        let px = *svg_coord(raw_x).as_base();
+        let py = *svg_coord(raw_y).as_base();
         let label = format!("{}★", fmt_num(thr as f64));
         let width = (estimate_text_width(&label, 12.0) + 14.0).ceil().max(46.0);
 
         for (dx, dy) in offsets {
-            let bx =
-                (px + dx - width / 2.0).clamp(x0 + 4.0, (x0 + plot_w - width - 4.0).max(x0 + 4.0));
-            let by = (py + dy - height / 2.0)
-                .clamp(y0 + 4.0, (y0 + plot_h - height - 4.0).max(y0 + 4.0));
+            let bx = *svg_coord(
+                (px + dx - width / 2.0).clamp(x0 + 4.0, (x0 + plot_w - width - 4.0).max(x0 + 4.0)),
+            )
+            .as_base();
+            let by = *svg_coord(
+                (py + dy - height / 2.0)
+                    .clamp(y0 + 4.0, (y0 + plot_h - height - 4.0).max(y0 + 4.0)),
+            )
+            .as_base();
             let candidate_box = Rect {
                 x1: bx - 4.0,
                 y1: by - 4.0,

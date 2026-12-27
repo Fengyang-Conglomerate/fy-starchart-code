@@ -1,6 +1,6 @@
-//! `crates.io` downloads adapter: supports single-crate and multi-crate workspace aggregation, strict `<= 1 req/s` polite rate limiting, and 90-day cumulative back-calculation.
+//! `crates.io` downloads adapter supporting single- and multi-crate workspace aggregation, canonical deduplication, polite `<= 1 req/s` throttling, and 90-day cumulative backfilling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 
 use serde::Deserialize;
@@ -9,6 +9,7 @@ use crate::date::NaiveDate;
 use crate::error::{Error, Result};
 use crate::fetch::HttpClient;
 use crate::model::{DailyPoint, SecondaryKind, SecondarySeries};
+use crate::refined::parse_unscoped_package_name;
 
 #[derive(Debug, Deserialize)]
 struct CrateMetaEnvelope {
@@ -46,7 +47,36 @@ struct ExtraDownload {
     downloads: u64,
 }
 
-/// Reconstructs a daily cumulative curve from the all-time total download count and recent 90-day daily deltas.
+/// Normalizes a `crates.io` crate name for deduplication (case-insensitive, `-` and `_` equivalent).
+#[must_use]
+pub(crate) fn normalize_crate_key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
+}
+
+/// Validates and deduplicates crate names using canonical `crates.io` equivalence, returning `(fetch_names, sorted_normalized_packages)`.
+pub(crate) fn validate_and_dedup_crates(crates: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut fetch_names = Vec::new();
+    for raw in crates {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let validated = parse_unscoped_package_name(raw)?;
+        let canonical = normalize_crate_key(validated.as_inner());
+        if seen.insert(canonical) {
+            fetch_names.push(validated.into_inner());
+        }
+    }
+    if fetch_names.is_empty() {
+        return Err(Error::InvalidInput(
+            "at least one crate name is required for crates.io secondary axis".into(),
+        ));
+    }
+    let normalized_packages: Vec<String> = seen.into_iter().collect();
+    Ok((fetch_names, normalized_packages))
+}
+
+/// Reconstructs a cumulative daily curve from all-time total downloads and recent 90-day daily deltas.
 #[must_use]
 pub fn reconstruct_cumulative_from_total(
     daily_deltas: &BTreeMap<NaiveDate, u64>,
@@ -76,29 +106,20 @@ pub fn reconstruct_cumulative_from_total(
     points
 }
 
-/// Fetches the cumulative download curve for one or more crates (supporting multi-crate Rust workspaces).
+/// Fetches the cumulative download series for one or more crates (supporting multi-crate Rust workspaces).
 ///
-/// Sleeps `1.1s` between requests by default to strictly comply with the `crates.io` crawler policy (`<= 1 req/s`).
+/// Validates package names with white-box predicates, deduplicates `-`/`_` case-equivalent names, and sleeps `1.1s` between requests to honor `crates.io`'s crawler policy (`<= 1 req/s`).
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if the crate list is empty, a network error occurs, or `crates.io` returns a non-`200` status code.
+/// Returns [`Error`] if the crate list is empty, contains invalid names, or a network/non-`200` HTTP error occurs.
 pub fn fetch_crates_downloads(
     client: &HttpClient,
     crates: &[String],
     label_en: Option<String>,
     label_zh: Option<String>,
 ) -> Result<SecondarySeries> {
-    let valid_crates: Vec<&str> = crates
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if valid_crates.is_empty() {
-        return Err(Error::InvalidInput(
-            "at least one crate name is required for crates.io secondary axis".into(),
-        ));
-    }
+    let (valid_crates, normalized_packages) = validate_and_dedup_crates(crates)?;
 
     let today = NaiveDate::today_utc();
     let mut total_downloads = 0_u64;
@@ -147,6 +168,7 @@ pub fn fetch_crates_downloads(
         kind: SecondaryKind::Crates,
         label_en,
         label_zh,
+        packages: normalized_packages,
         points,
     })
 }

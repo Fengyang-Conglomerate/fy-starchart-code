@@ -1,6 +1,6 @@
 # Reusable Composite GitHub Action for fy-starchart
 name: "fy-starchart"
-description: "Generate self-hosted GitHub star history & organization overview SVG charts and incremental JSON snapshots."
+description: "Generate self-hosted GitHub star history & organization overview SVG charts and incremental TOML/JSON snapshots."
 
 inputs:
   mode:
@@ -8,7 +8,7 @@ inputs:
     required: false
     default: "repo"
   target:
-    description: "Target repository (owner/repo) or organization login; defaults to the current repository/organization when empty and no config file is provided"
+    description: "Target repository (owner/repo) or organization login; defaults to the current repository/organization when empty and repo/org is unset in config"
     required: false
     default: ""
   config:
@@ -20,7 +20,7 @@ inputs:
     required: false
     default: ""
   packages:
-    description: "Comma-separated package names for the secondary axis (supports multi-package aggregation)"
+    description: "Comma-separated package names for the secondary axis (supports multi-package aggregation and npm @scope/pkg)"
     required: false
     default: ""
   custom-file:
@@ -63,6 +63,10 @@ inputs:
     description: "Release event source: releases (default, published GitHub Releases only) or tags (opt-in SemVer Git Tags)"
     required: false
     default: ""
+  release-date:
+    description: "Release date strategy: earliest (default, earlier of published_at and created_at) or published (prefer published_at, suitable for release-drafter)"
+    required: false
+    default: ""
   dark-primary:
     description: "Optional dark-mode primary accent hex color override (#RGB or #RRGGBB)"
     required: false
@@ -84,7 +88,7 @@ inputs:
     required: false
     default: ""
   history-path:
-    description: "Incremental history JSON snapshot path (inherits config or default data/history.json / data/org-history.json when empty)"
+    description: "Incremental history snapshot path (inherits config or default data/history.toml / data/org-history.toml when empty; also supports .json)"
     required: false
     default: ""
   file-prefix:
@@ -107,17 +111,60 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Compute fy-starchart source hash
+    - name: Compute fy-starchart source hash and runtime ABI
       id: src-hash
       shell: bash
       run: |
-        HASH=$(
-          {
-            sha256sum "${{ github.action_path }}/Cargo.toml" "${{ github.action_path }}/Cargo.lock"
-            find "${{ github.action_path }}/src" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
-          } | sha256sum | cut -d' ' -f1
-        )
+        ACTION_PATH="${{ github.action_path }}"
+        # Cross-platform source digest (prefer python3; fall back to GNU sha256sum or macOS shasum -a 256 without BSD-incompatible flags)
+        if command -v python3 >/dev/null 2>&1; then
+          HASH=$(python3 - "$ACTION_PATH" <<'PY'
+        import hashlib, pathlib, sys
+        root = pathlib.Path(sys.argv[1])
+        files = [root / "Cargo.toml", root / "Cargo.lock"]
+        files.extend(sorted((root / "src").rglob("*")))
+        h = hashlib.sha256()
+        for p in files:
+            if p.is_file():
+                rel = p.relative_to(root).as_posix()
+                h.update(rel.encode("utf-8"))
+                h.update(b"\0")
+                h.update(p.read_bytes())
+                h.update(b"\0")
+        print(h.hexdigest())
+        PY
+          )
+        else
+          if command -v sha256sum >/dev/null 2>&1; then
+            HASH_CMD=(sha256sum)
+          elif command -v shasum >/dev/null 2>&1; then
+            HASH_CMD=(shasum -a 256)
+          else
+            echo "::error::Neither python3, sha256sum, nor shasum is available to compute source hash."
+            exit 1
+          fi
+          HASH=$(
+            {
+              "${HASH_CMD[@]}" "$ACTION_PATH/Cargo.toml" "$ACTION_PATH/Cargo.lock"
+              find "$ACTION_PATH/src" -type f | LC_ALL=C sort | while IFS= read -r f; do
+                "${HASH_CMD[@]}" "$f"
+              done
+            } | "${HASH_CMD[@]}" | awk '{print $1}'
+          )
+        fi
+
+        # Include OS and glibc ABI identifiers to prevent incompatible dynamically linked binaries across Ubuntu releases
+        ABI_TAG="${RUNNER_OS:-unknown}"
+        if [[ "$ABI_TAG" == "Linux" ]]; then
+          GLIBC_VER=$(ldd --version 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+' | tail -n 1 || echo "unknown")
+          OS_ID=$(. /etc/os-release 2>/dev/null && echo "${ID:-linux}-${VERSION_ID:-unknown}" || echo "linux")
+          ABI_TAG="${OS_ID}-glibc${GLIBC_VER}"
+        elif [[ "$ABI_TAG" == "macOS" ]]; then
+          ABI_TAG="macos-$(sw_vers -productVersion 2>/dev/null | cut -d. -f1 || echo unknown)"
+        fi
+
         echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
+        echo "abi=${ABI_TAG}" >> "$GITHUB_OUTPUT"
 
     - name: Restore cached fy-starchart binary
       id: cache-bin
@@ -126,7 +173,7 @@ runs:
         path: |
           ${{ github.action_path }}/target/release/fy-starchart
           ${{ github.action_path }}/target/release/fy-starchart.exe
-        key: fy-starchart-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust-toolchain }}-${{ steps.src-hash.outputs.hash }}
+        key: fy-starchart-${{ runner.os }}-${{ runner.arch }}-${{ steps.src-hash.outputs.abi }}-${{ inputs.rust-toolchain }}-${{ steps.src-hash.outputs.hash }}
 
     - name: Install Rust toolchain
       if: steps.cache-bin.outputs.cache-hit != 'true'
@@ -158,6 +205,7 @@ runs:
         FY_NO_ANIMATE: ${{ inputs.no-animate }}
         FY_MAX_RELEASE_TAGS: ${{ inputs.max-release-tags }}
         FY_RELEASE_SOURCE: ${{ inputs.release-source }}
+        FY_RELEASE_DATE: ${{ inputs.release-date }}
         FY_DARK_PRIMARY: ${{ inputs.dark-primary }}
         FY_LIGHT_PRIMARY: ${{ inputs.light-primary }}
         FY_DARK_SECONDARY: ${{ inputs.dark-secondary }}
@@ -172,6 +220,22 @@ runs:
           BIN="${BIN}.exe"
         fi
         chmod +x "$BIN" 2>/dev/null || true
+
+        # Check whether the config file defines a top-level repo/org key so style-only configs fall back to the current repo/org when target is empty
+        config_has_top_level_key() {
+          local cfg_file="$1"
+          local key="$2"
+          [[ -f "$cfg_file" ]] || return 1
+          awk -v key="$key" '
+            /^[[:space:]]*\[/ { exit }
+            {
+              line = $0
+              sub(/#.*/, "", line)
+              if (line ~ "^[[:space:]]*" key "[[:space:]]*=") { found = 1; exit }
+            }
+            END { exit(found ? 0 : 1) }
+          ' "$cfg_file"
+        }
 
         ARGS=()
         if [[ -n "$FY_CONFIG" ]]; then
@@ -223,7 +287,7 @@ runs:
           ORG_ARGS=()
           if [[ -n "$FY_TARGET" ]]; then
             ORG_ARGS+=(--org "$FY_TARGET")
-          elif [[ -z "$FY_CONFIG" ]]; then
+          elif [[ -z "$FY_CONFIG" ]] || ! config_has_top_level_key "$FY_CONFIG" "org"; then
             ORG_ARGS+=(--org "${GITHUB_REPOSITORY_OWNER}")
           fi
           if [[ -n "$FY_EXCLUDE_REPOS" ]]; then
@@ -237,7 +301,7 @@ runs:
           REPO_ARGS=()
           if [[ -n "$FY_TARGET" ]]; then
             REPO_ARGS+=(--repo "$FY_TARGET")
-          elif [[ -z "$FY_CONFIG" ]]; then
+          elif [[ -z "$FY_CONFIG" ]] || ! config_has_top_level_key "$FY_CONFIG" "repo"; then
             REPO_ARGS+=(--repo "${GITHUB_REPOSITORY}")
           fi
           if [[ -n "$FY_HISTORY_PATH" ]]; then
@@ -248,6 +312,9 @@ runs:
           fi
           if [[ -n "$FY_RELEASE_SOURCE" ]]; then
             REPO_ARGS+=(--release-source "$FY_RELEASE_SOURCE")
+          fi
+          if [[ -n "$FY_RELEASE_DATE" ]]; then
+            REPO_ARGS+=(--release-date "$FY_RELEASE_DATE")
           fi
           if [[ -n "$FY_PACKAGES" ]]; then
             REPO_ARGS+=(--packages "$FY_PACKAGES")

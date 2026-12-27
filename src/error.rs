@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Runtime and parsing error enum for `fy-starchart`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// Local file read/write failure.
@@ -30,12 +31,12 @@ pub enum Error {
         /// Underlying `serde_json` error.
         source: serde_json::Error,
     },
-    /// TOML configuration parsing failure.
+    /// TOML parsing or serialization failure (covering config files and history snapshots).
     Toml {
-        /// Configuration file path.
-        path: PathBuf,
-        /// Underlying `toml` error.
-        source: toml::de::Error,
+        /// Context description (e.g. config path or snapshot operation).
+        context: String,
+        /// Underlying TOML deserialization/serialization error.
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// Invalid date, version tag, argument, or custom data format.
     InvalidInput(String),
@@ -55,6 +56,23 @@ impl Error {
         Self::Json {
             context: context.into(),
             source,
+        }
+    }
+
+    /// Constructs a TOML deserialization error with context.
+    pub(crate) fn toml_de(context: impl Into<String>, source: toml::de::Error) -> Self {
+        Self::Toml {
+            context: context.into(),
+            source: Box::new(source),
+        }
+    }
+
+    /// Constructs a TOML serialization error with context.
+    #[allow(dead_code)]
+    pub(crate) fn toml_ser(context: impl Into<String>, source: toml::ser::Error) -> Self {
+        Self::Toml {
+            context: context.into(),
+            source: Box::new(source),
         }
     }
 
@@ -78,9 +96,7 @@ impl fmt::Display for Error {
             Self::Io { path: None, source } => write!(f, "I/O error: {source}"),
             Self::Http { url, message } => write!(f, "HTTP request failed ({url}): {message}"),
             Self::Json { context, source } => write!(f, "JSON error ({context}): {source}"),
-            Self::Toml { path, source } => {
-                write!(f, "failed to parse config {}: {source}", path.display())
-            }
+            Self::Toml { context, source } => write!(f, "TOML error ({context}): {source}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
     }
@@ -91,7 +107,7 @@ impl std::error::Error for Error {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
-            Self::Toml { source, .. } => Some(source),
+            Self::Toml { source, .. } => Some(source.as_ref()),
             Self::Http { .. } | Self::InvalidInput(_) => None,
         }
     }

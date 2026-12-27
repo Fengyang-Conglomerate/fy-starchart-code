@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use clap::Parser;
 #[cfg(feature = "cli")]
 use fy_starchart::cli::{Cli, run};
-use fy_starchart::config::{FileConfig, ReleaseSource, is_valid_hex_color};
+use fy_starchart::config::FileConfig;
+#[cfg(feature = "fetch")]
+use fy_starchart::config::{ReleaseDateStrategy, ReleaseSource, is_valid_hex_color};
 use fy_starchart::date::NaiveDate;
 #[cfg(feature = "fetch")]
 use fy_starchart::fetch::crates_io::reconstruct_cumulative_from_total;
@@ -15,6 +17,7 @@ use fy_starchart::fetch::custom::load_custom_series;
 #[cfg(feature = "fetch")]
 use fy_starchart::fetch::github::{
     aggregate_cumulative_series, expand_weekly_history, filter_semver_tags, resolve_release_date,
+    resolve_release_date_with_strategy,
 };
 use fy_starchart::geo::aggregate_locations;
 use fy_starchart::geo::dict::{resolve_country_code, resolve_iso2};
@@ -30,8 +33,11 @@ use fy_starchart::model::{
     sample_repo_history,
 };
 use fy_starchart::refined::{
-    NonEmptyPoints, first_point, is_valid_country_code, is_valid_repo_id, last_point,
-    parse_country_code, parse_hex_color, parse_repo_id, parse_trimmed_name, split_repo_id,
+    NonEmptyPoints, SvgPoint, first_point, fmt_svg_coord, fmt_svg_coord_int, is_valid_country_code,
+    is_valid_file_prefix, is_valid_org_name, is_valid_package_name, is_valid_repo_id, last_point,
+    parse_country_code, parse_file_prefix, parse_hex_color, parse_org_name, parse_package_name,
+    parse_repo_id, parse_trimmed_name, parse_unscoped_package_name, split_repo_id, svg_coord,
+    try_svg_coord,
 };
 
 #[test]
@@ -333,8 +339,8 @@ fn cli_init_demo_and_render_config_override_precedence_work() {
     ])
     .unwrap();
     run(demo_cli).unwrap();
-    let sample_json = demo_dir.join("sample-repo-history.json");
-    assert!(sample_json.exists());
+    let sample_toml = demo_dir.join("sample-repo-history.toml");
+    assert!(sample_toml.exists());
 
     // 3. Verify CLI > fy-starchart.toml > defaults precedence:
     //    Config sets header_style = "legend", themes = ["light"], langs = ["zh-CN"], file_prefix = "from-toml";
@@ -354,7 +360,7 @@ fn cli_init_demo_and_render_config_override_precedence_work() {
         "fy-starchart",
         "render",
         "--input",
-        sample_json.to_str().unwrap(),
+        sample_toml.to_str().unwrap(),
         "--config",
         custom_cfg.to_str().unwrap(),
         "--themes",
@@ -388,7 +394,7 @@ fn release_source_tag_filtering_and_config_deserialization() {
     let filtered = filter_semver_tags(&raw, 2);
     assert_eq!(filtered.len(), 2);
     assert_eq!(filtered[0], ("v0.2.1".into(), "bbb".into(), false));
-    assert_eq!(filtered[1], ("v0.2.0-rc.1".into(), "ccc".into(), true));
+    assert_eq!(filtered[1], ("v0.1.0".into(), "eee".into(), false));
 
     let cfg_default: FileConfig = toml::from_str("").expect("default toml");
     assert_eq!(cfg_default.release_source, ReleaseSource::Releases);
@@ -539,6 +545,7 @@ fn weekly_history_expansion_and_incremental_merge() {
             kind: SecondaryKind::Crates,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![DailyPoint {
                 date: early_date,
                 value: 200,
@@ -557,6 +564,7 @@ fn weekly_history_expansion_and_incremental_merge() {
             kind: SecondaryKind::Crates,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![DailyPoint {
                 date: recent_date,
                 value: 9_000,
@@ -707,7 +715,8 @@ fn error_display_and_source_chain_and_config_io_errors() {
     let bad_toml = dir.join("broken.toml");
     std::fs::write(&bad_toml, "repo = [unterminated").unwrap();
     let toml_err = FileConfig::load(&bad_toml).expect_err("bad toml");
-    assert!(toml_err.to_string().contains("failed to parse config"));
+    assert!(toml_err.to_string().contains("TOML error"));
+    assert!(toml_err.to_string().contains("parsing config"));
     assert!(toml_err.source().is_some());
 
     // 3. JSON parse error
@@ -752,6 +761,7 @@ fn model_secondary_labels_and_org_helpers() {
         kind: SecondaryKind::Pypi,
         label_en: Some(String::new()),
         label_zh: Some(String::new()),
+        packages: vec![],
         points: vec![],
     };
     assert_eq!(empty_sec.badge_label(false), "PyPI");
@@ -802,6 +812,7 @@ fn model_repo_merge_branches_cover_releases_and_secondary_transitions() {
             kind: SecondaryKind::Crates,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![DailyPoint {
                 date: d1,
                 value: 100,
@@ -850,6 +861,7 @@ fn model_repo_merge_branches_cover_releases_and_secondary_transitions() {
             kind: SecondaryKind::Crates,
             label_en: Some("Crates".into()),
             label_zh: Some("包下载".into()),
+            packages: vec![],
             points: vec![
                 DailyPoint {
                     date: d1,
@@ -897,6 +909,7 @@ fn model_repo_merge_switches_and_disables_secondary_axis() {
             kind: SecondaryKind::Crates,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![DailyPoint {
                 date: d1,
                 value: 100,
@@ -914,6 +927,7 @@ fn model_repo_merge_switches_and_disables_secondary_axis() {
             kind: SecondaryKind::Npm,
             label_en: None,
             label_zh: None,
+            packages: vec![],
             points: vec![DailyPoint {
                 date: d2,
                 value: 300,
@@ -1358,8 +1372,10 @@ fn refined_domain_types_enforce_invariants_with_friendly_errors() {
     assert!(!is_valid_repo_id("./repo"));
     assert!(!is_valid_repo_id("owner/repo?q=1"));
     assert!(!is_valid_repo_id("owner/a/b"));
-    let repo = parse_repo_id(" /acme/my.repo_1/ ").unwrap();
+    let repo = parse_repo_id(" acme/my.repo_1 ").unwrap();
     assert_eq!(split_repo_id(repo.as_view()), ("acme", "my.repo_1"));
+    assert!(parse_repo_id(" /acme/my.repo_1/ ").is_err());
+    assert!(parse_repo_id("///owner/repo///").is_err());
     assert!(parse_repo_id("acme/..").is_err());
 
     // TrimmedName: rejects pure ASCII and Unicode whitespace
@@ -1377,4 +1393,746 @@ fn refined_domain_types_enforce_invariants_with_friendly_errors() {
     let non_empty = NonEmptyPoints::try_from_ref(&pts).unwrap();
     assert_eq!(first_point(non_empty), pts[0]);
     assert_eq!(last_point(non_empty), pts[1]);
+}
+
+#[test]
+fn svg_coord_rational_f64_guards_nan_inf_and_neg_zero() {
+    for raw in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0_f64] {
+        let safe = svg_coord(raw);
+        assert_eq!(safe.as_base().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(fmt_svg_coord(safe).to_string(), "0.0");
+        assert_eq!(fmt_svg_coord_int(safe).to_string(), "0");
+    }
+
+    assert_eq!(
+        try_svg_coord(-0.0_f64).map(|c| c.as_base().to_bits()),
+        Some(0.0_f64.to_bits())
+    );
+    assert!(try_svg_coord(f64::NAN).is_none());
+    assert!(try_svg_coord(f64::INFINITY).is_none());
+    assert!(try_svg_coord(f64::NEG_INFINITY).is_none());
+    assert_eq!(
+        try_svg_coord(42.125).map(|c| *c.as_base()),
+        Some(42.125_f64)
+    );
+
+    // Small negative numbers rounding to zero must never emit "-0.0" or "-0"
+    assert_eq!(fmt_svg_coord(svg_coord(-0.04)).to_string(), "0.0");
+    assert_eq!(fmt_svg_coord_int(svg_coord(-0.4)).to_string(), "0");
+    assert_eq!(fmt_svg_coord(svg_coord(-0.25)).to_string(), "-0.2");
+
+    // Underlying double-precision f64 bits are preserved without precision loss
+    let precise = SvgPoint::new(123.456_789_012_3, -45.678_901_234_5);
+    assert_eq!(precise.x_f64().to_bits(), 123.456_789_012_3_f64.to_bits());
+    assert_eq!(precise.y_f64().to_bits(), (-45.678_901_234_5_f64).to_bits());
+}
+
+#[test]
+fn refined_org_package_and_file_prefix_validators() {
+    assert!(is_valid_org_name("Fengyang-Conglomerate"));
+    assert!(is_valid_org_name("acme_1"));
+    assert!(is_valid_org_name("a"));
+    assert_eq!(parse_org_name(" acme-org ").unwrap(), "acme-org");
+    for bad_org in [
+        "", "   ", "-lead", "trail-", "org/sub", "../evil", "org?x=1", "org#frag", "org.dot",
+        "org name",
+    ] {
+        assert!(
+            !is_valid_org_name(bad_org),
+            "expected invalid org: {bad_org}"
+        );
+        assert!(parse_org_name(bad_org).is_err());
+    }
+
+    assert!(is_valid_package_name("fy-starchart"));
+    assert!(is_valid_package_name("fy_refine_core"));
+    assert!(is_valid_package_name("zope.interface"));
+    assert!(is_valid_package_name("@types/node"));
+    assert!(is_valid_package_name("@babel/plugin-transform"));
+    assert_eq!(parse_package_name(" @types/node ").unwrap(), "@types/node");
+    assert_eq!(
+        parse_unscoped_package_name(" fy-starchart ").unwrap(),
+        "fy-starchart"
+    );
+    assert!(parse_unscoped_package_name("@types/node").is_err());
+    for bad_pkg in [
+        "",
+        "../etc",
+        "foo/bar",
+        "@scope/pkg/extra",
+        "@scope/..",
+        "@../pkg",
+        "pkg..bad",
+        "pkg?q=1",
+        "pkg#1",
+        ".dot",
+        "_under",
+    ] {
+        assert!(
+            !is_valid_package_name(bad_pkg),
+            "expected invalid pkg: {bad_pkg}"
+        );
+        assert!(parse_package_name(bad_pkg).is_err());
+    }
+
+    assert!(is_valid_file_prefix("star-chart"));
+    assert!(is_valid_file_prefix("org_overview.v2"));
+    assert_eq!(parse_file_prefix(" star-chart ").unwrap(), "star-chart");
+    for bad_prefix in [
+        "",
+        "   ",
+        "../../evil",
+        "dir/name",
+        "dir\\name",
+        "a..b",
+        "bad\0null",
+        ".hidden",
+        ".",
+        "..",
+        "line\nbreak",
+    ] {
+        assert!(
+            !is_valid_file_prefix(bad_prefix),
+            "expected invalid prefix: {bad_prefix:?}"
+        );
+        assert!(parse_file_prefix(bad_prefix).is_err());
+    }
+
+    // FileConfig::validate rejects invalid file_prefix, org, and package names
+    let bad_prefix_cfg = FileConfig {
+        file_prefix: Some("../../escape".into()),
+        ..FileConfig::default()
+    };
+    assert!(bad_prefix_cfg.validate().is_err());
+
+    let mut scoped_crates_cfg = FileConfig::default();
+    scoped_crates_cfg.secondary.kind = SecondaryKind::Crates;
+    scoped_crates_cfg.secondary.packages = vec!["@scope/pkg".into()];
+    assert!(scoped_crates_cfg.validate().is_err());
+
+    let mut scoped_npm_cfg = FileConfig::default();
+    scoped_npm_cfg.secondary.kind = SecondaryKind::Npm;
+    scoped_npm_cfg.secondary.packages = vec!["@types/node".into()];
+    assert!(scoped_npm_cfg.validate().is_ok());
+}
+
+#[test]
+fn naive_date_year_bounds_and_overflow_safety() {
+    assert!(NaiveDate::from_ymd(-1, 1, 1).is_err());
+    assert!(NaiveDate::from_ymd(10_000, 1, 1).is_err());
+    let min_d = NaiveDate::from_ymd(0, 1, 1).unwrap();
+    let max_d = NaiveDate::from_ymd(9999, 12, 31).unwrap();
+    assert_eq!(min_d.to_string(), "0000-01-01");
+    assert_eq!(max_d.to_string(), "9999-12-31");
+    assert_eq!(min_d.to_string().parse::<NaiveDate>().unwrap(), min_d);
+    assert_eq!(max_d.to_string().parse::<NaiveDate>().unwrap(), max_d);
+    assert_eq!(NaiveDate::from_unix_days(i64::MIN), min_d);
+    assert_eq!(NaiveDate::from_unix_days(i64::MAX), max_d);
+    assert_eq!(max_d.add_days(i64::MAX), max_d);
+    assert_eq!(min_d.add_days(i64::MIN), min_d);
+    assert_eq!(
+        NaiveDate::from_ymd(2026, 12, 27).unwrap().format_md(),
+        "12-27"
+    );
+}
+
+#[test]
+fn nice_axis_small_integers_and_fmt_num_carry_and_billion_tier() {
+    // Skip the 2.5 candidate factor for small integer axes (peak 8, 4 intervals) to avoid fractional step rounding skew
+    let axis8 = LinearAxis::nice(8, 4);
+    assert_eq!(axis8.step, 5.0);
+    assert_eq!(axis8.ticks, vec![0.0, 5.0, 10.0, 15.0, 20.0]);
+    for &t in &axis8.ticks {
+        assert!((t.fract()).abs() < 1e-9);
+    }
+
+    assert_eq!(fmt_num(999.4), "999");
+    assert_eq!(fmt_num(999.5), "1k");
+    assert_eq!(fmt_num(999.6), "1k");
+    assert_eq!(fmt_num(999_949.0), "999.9k");
+    assert_eq!(fmt_num(999_950.0), "1M");
+    assert_eq!(fmt_num(999_960.0), "1M");
+    assert_eq!(fmt_num(999_949_999.0), "999.9M");
+    assert_eq!(fmt_num(999_950_000.0), "1B");
+    assert_eq!(fmt_num(1_500_000_000.0), "1.5B");
+    assert_eq!(fmt_num(f64::NAN), "0");
+    assert_eq!(fmt_num(-0.0), "0");
+}
+
+#[test]
+fn select_releases_monotonic_max_stable_prevents_lts_backport_escalation() {
+    let base = NaiveDate::from_ymd(2025, 1, 1).unwrap();
+    let stars = vec![
+        DailyPoint {
+            date: base,
+            value: 100,
+        },
+        DailyPoint {
+            date: base.add_days(300),
+            value: 1_000,
+        },
+    ];
+    let rels = vec![
+        ReleaseEvent {
+            tag: "v1.0.0".into(),
+            date: base.add_days(10),
+            prerelease: false,
+        },
+        ReleaseEvent {
+            tag: "v2.0.0".into(),
+            date: base.add_days(80),
+            prerelease: false,
+        },
+        // LTS branch backport maintenance release
+        ReleaseEvent {
+            tag: "v1.5.0".into(),
+            date: base.add_days(140),
+            prerelease: false,
+        },
+        // Mainline patch release: highest stable version is already 2.0.0, must not be promoted to a major jump
+        ReleaseEvent {
+            tag: "v2.0.1".into(),
+            date: base.add_days(200),
+            prerelease: false,
+        },
+        ReleaseEvent {
+            tag: "v3.0.0".into(),
+            date: base.add_days(280),
+            prerelease: false,
+        },
+    ];
+    let sel = select_releases(
+        &rels,
+        &stars,
+        ReleaseLayoutParams {
+            min_date: base,
+            max_date: base.add_days(300),
+            x0: 64.0,
+            plot_w: 604.0,
+            max_tags: 6,
+            min_dx: 76.0,
+        },
+    );
+    assert!(sel.chosen.iter().any(|r| r.tag == "v1.0.0"));
+    assert!(sel.chosen.iter().any(|r| r.tag == "v2.0.0"));
+    assert!(sel.chosen.iter().any(|r| r.tag == "v3.0.0"));
+    assert!(
+        !sel.chosen.iter().any(|r| r.tag == "v2.0.1"),
+        "patch release after LTS backport must stay Tier 3: {:?}",
+        sel.chosen
+    );
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn release_date_strategy_and_semver_stratified_tag_truncation() {
+    // earliest picks min(published_at, created_at); published prefers published_at (for release-drafter repos)
+    assert_eq!(
+        resolve_release_date_with_strategy(
+            Some("2026-12-27T00:00:00Z"),
+            "2026-10-01T00:00:00Z",
+            ReleaseDateStrategy::Earliest
+        ),
+        Some(NaiveDate::from_ymd(2026, 10, 1).unwrap())
+    );
+    assert_eq!(
+        resolve_release_date_with_strategy(
+            Some("2026-12-27T00:00:00Z"),
+            "2026-10-01T00:00:00Z",
+            ReleaseDateStrategy::Published
+        ),
+        Some(NaiveDate::from_ymd(2026, 12, 27).unwrap())
+    );
+    assert_eq!(
+        resolve_release_date_with_strategy(
+            None,
+            "2026-10-01T00:00:00Z",
+            ReleaseDateStrategy::Published
+        ),
+        Some(NaiveDate::from_ymd(2026, 10, 1).unwrap())
+    );
+
+    let cfg_default: FileConfig = toml::from_str("").unwrap();
+    assert_eq!(cfg_default.release_date, ReleaseDateStrategy::Earliest);
+    let cfg_pub: FileConfig = toml::from_str(r#"release_date = "published""#).unwrap();
+    assert_eq!(cfg_pub.release_date, ReleaseDateStrategy::Published);
+
+    // Simulate GitHub /tags returning 80+ tags in descending lexicographic order ('v0.9.x' before 'v0.10.0')
+    let mut tags: Vec<(String, String)> = Vec::new();
+    for minor in 1..=10_u64 {
+        for patch in 0..=6_u64 {
+            tags.push((
+                format!("v0.{minor}.{patch}"),
+                format!("sha-{minor}-{patch}"),
+            ));
+        }
+    }
+    tags.push(("v1.0.0".into(), "sha-100".into()));
+    tags.push(("v2.0.0".into(), "sha-200".into()));
+    tags.sort_by(|a, b| b.0.cmp(&a.0)); // Simulate GitHub descending lexicographic order
+
+    let selected = filter_semver_tags(&tags, 20);
+    assert_eq!(selected.len(), 20);
+    let names: Vec<&str> = selected.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert!(names.contains(&"v2.0.0"), "must retain latest: {names:?}");
+    assert!(names.contains(&"v0.1.0"), "must retain oldest: {names:?}");
+    assert!(names.contains(&"v1.0.0"), "must retain major: {names:?}");
+    assert!(
+        names.contains(&"v0.10.0"),
+        "must retain v0.10.0 despite lexicographic order: {names:?}"
+    );
+}
+
+#[test]
+fn geo_dict_us_state_disambiguation_bare_no_and_extended_world_coverage() {
+    // US state codes colliding with ISO2 country codes are disambiguated using preceding US city context
+    for (raw, expected) in [
+        ("Chicago, IL", Some("US")),
+        ("Denver, CO", Some("US")),
+        ("Indianapolis, IN", Some("US")),
+        ("Cupertino, CA", Some("US")),
+        ("San Diego, CA", Some("US")),
+        ("Berkeley, CA", Some("US")),
+        ("Irvine, CA", Some("US")),
+        ("Boulder, CO", Some("US")),
+        ("St. Louis, MO", Some("US")),
+        ("Wilmington, DE", Some("US")),
+        ("Little Rock, AR", Some("US")),
+        ("Boise, ID", Some("US")),
+        // Genuine countries still match accurately
+        ("Tel Aviv, IL", Some("IL")),
+        ("Bogota, CO", Some("CO")),
+        ("Bengaluru, IN", Some("IN")),
+        ("Toronto, CA", Some("CA")),
+        ("Berlin, DE", Some("DE")),
+        ("Buenos Aires, AR", Some("AR")),
+        ("Jakarta, ID", Some("ID")),
+        // Bare "no" and placeholder strings no longer misclassify as Norway; real Norway locations still match
+        ("no", None),
+        ("No", None),
+        ("NO", None),
+        ("Earth, no", None),
+        ("Earth, NO", None),
+        ("Norway", Some("NO")),
+        ("Oslo, NO", Some("NO")),
+        ("Stavanger, NO", Some("NO")),
+        // Extended coverage matching countries mapped in world_map.rs (including Greenland)
+        ("Greenland", Some("GL")),
+        ("Nuuk", Some("GL")),
+        ("Bucharest, RO", Some("RO")),
+        ("Budapest, Hungary", Some("HU")),
+        ("Athens, GR", Some("GR")),
+        ("Bratislava, SK", Some("SK")),
+        ("Zagreb, HR", Some("HR")),
+        ("Belgrade, RS", Some("RS")),
+        ("Karachi, PK", Some("PK")),
+        ("Riyadh, SA", Some("SA")),
+        ("Lima, PE", Some("PE")),
+        ("Tallinn, EE", Some("EE")),
+        ("Reykjavik, Iceland", Some("IS")),
+        ("Nairobi, Kenya", Some("KE")),
+        ("Sofia, Bulgaria", Some("BG")),
+        ("Ljubljana, Slovenia", Some("SI")),
+        ("Riga, Latvia", Some("LV")),
+        ("Vilnius, Lithuania", Some("LT")),
+        ("Luxembourg", Some("LU")),
+        ("Minsk, Belarus", Some("BY")),
+        ("Dhaka, Bangladesh", Some("BD")),
+        ("Colombo, Sri Lanka", Some("LK")),
+        ("Kathmandu, Nepal", Some("NP")),
+        ("Almaty, Kazakhstan", Some("KZ")),
+        ("Tashkent, Uzbekistan", Some("UZ")),
+        ("Ulaanbaatar, Mongolia", Some("MN")),
+        ("Tehran, Iran", Some("IR")),
+        ("Baghdad, Iraq", Some("IQ")),
+        ("Amman, Jordan", Some("JO")),
+        ("Beirut, Lebanon", Some("LB")),
+        ("Doha, Qatar", Some("QA")),
+        ("Kuwait", Some("KW")),
+        ("Muscat, Oman", Some("OM")),
+        ("Bahrain", Some("BH")),
+        ("Yerevan, Armenia", Some("AM")),
+        ("Tbilisi, Republic of Georgia", Some("GE")),
+        ("Baku, Azerbaijan", Some("AZ")),
+        ("Montevideo, Uruguay", Some("UY")),
+        ("Caracas, Venezuela", Some("VE")),
+        ("Quito, Ecuador", Some("EC")),
+        ("Panama", Some("PA")),
+        ("Santo Domingo, Dominican Republic", Some("DO")),
+        ("Havana, Cuba", Some("CU")),
+        ("Guatemala", Some("GT")),
+        ("La Paz, Bolivia", Some("BO")),
+        ("Asuncion, Paraguay", Some("PY")),
+        ("San Juan, Puerto Rico", Some("PR")),
+        ("Casablanca, Morocco", Some("MA")),
+        ("Tunis, Tunisia", Some("TN")),
+        ("Algiers, Algeria", Some("DZ")),
+        ("Accra, Ghana", Some("GH")),
+        ("Addis Ababa, Ethiopia", Some("ET")),
+        ("Phnom Penh, Cambodia", Some("KH")),
+        ("Yangon, Myanmar", Some("MM")),
+        ("Vientiane, Laos", Some("LA")),
+        ("Brunei", Some("BN")),
+    ] {
+        assert_eq!(resolve_iso2(raw), expected, "location: {raw}");
+    }
+}
+
+#[test]
+fn geo_dict_extended_world_cities_coverage() {
+    // Verify standalone city matches via Stage 1B city table
+    for (city, expected) in [
+        ("Sofia", Some("BG")),
+        ("Ljubljana", Some("SI")),
+        ("Riga", Some("LV")),
+        ("Vilnius", Some("LT")),
+        ("Minsk", Some("BY")),
+        ("Dhaka", Some("BD")),
+        ("Colombo", Some("LK")),
+        ("Kathmandu", Some("NP")),
+        ("Almaty", Some("KZ")),
+        ("Tashkent", Some("UZ")),
+        ("Ulaanbaatar", Some("MN")),
+        ("Tehran", Some("IR")),
+        ("Baghdad", Some("IQ")),
+        ("Amman", Some("JO")),
+        ("Beirut", Some("LB")),
+        ("Doha", Some("QA")),
+        ("Muscat", Some("OM")),
+        ("Yerevan", Some("AM")),
+        ("Tbilisi", Some("GE")),
+        ("Baku", Some("AZ")),
+        ("Montevideo", Some("UY")),
+        ("Caracas", Some("VE")),
+        ("Quito", Some("EC")),
+        ("Santo Domingo", Some("DO")),
+        ("Havana", Some("CU")),
+        ("La Paz", Some("BO")),
+        ("Asuncion", Some("PY")),
+        ("San Juan", Some("PR")),
+        ("Casablanca", Some("MA")),
+        ("Tunis", Some("TN")),
+        ("Algiers", Some("DZ")),
+        ("Accra", Some("GH")),
+        ("Addis Ababa", Some("ET")),
+        ("Phnom Penh", Some("KH")),
+        ("Yangon", Some("MM")),
+        ("Vientiane", Some("LA")),
+        ("Bucharest", Some("RO")),
+        ("Budapest", Some("HU")),
+        ("Athens", Some("GR")),
+        ("Bratislava", Some("SK")),
+        ("Zagreb", Some("HR")),
+        ("Belgrade", Some("RS")),
+        ("Karachi", Some("PK")),
+        ("Riyadh", Some("SA")),
+        ("Lima", Some("PE")),
+        ("Tallinn", Some("EE")),
+        ("Reykjavik", Some("IS")),
+        ("Nairobi", Some("KE")),
+    ] {
+        assert_eq!(resolve_iso2(city), expected, "city: {city}");
+    }
+}
+
+#[test]
+fn model_custom_non_monotonic_idempotent_and_label_clearing() {
+    let d1 = NaiveDate::from_ymd(2026, 1, 1).unwrap();
+    let d2 = NaiveDate::from_ymd(2026, 2, 1).unwrap();
+    let d3 = NaiveDate::from_ymd(2026, 3, 1).unwrap();
+
+    // Repeated merges of a non-monotonic SecondaryKind::Custom series stay idempotent and apply edits/deletions immediately
+    let mut repo = RepoHistory {
+        repo: "acme/app".into(),
+        updated_at: d2,
+        stars: vec![DailyPoint { date: d1, value: 5 }],
+        releases: vec![],
+        secondary: Some(SecondarySeries {
+            kind: SecondaryKind::Custom,
+            label_en: Some("DAU".into()),
+            label_zh: Some("日活".into()),
+            packages: vec![],
+            points: vec![
+                DailyPoint {
+                    date: d1,
+                    value: 1_000,
+                },
+                DailyPoint {
+                    date: d2,
+                    value: 200,
+                },
+            ],
+        }),
+    };
+    let same_custom = repo.clone();
+    repo.merge_with(same_custom);
+    let sec = repo.secondary.as_ref().unwrap();
+    assert_eq!(sec.points[0].value, 1_000);
+    assert_eq!(sec.points[1].value, 200);
+
+    // Edit historical values and clear custom labels
+    repo.merge_with(RepoHistory {
+        repo: "acme/app".into(),
+        updated_at: d3,
+        stars: vec![DailyPoint {
+            date: d3,
+            value: 10,
+        }],
+        releases: vec![],
+        secondary: Some(SecondarySeries {
+            kind: SecondaryKind::Custom,
+            label_en: None,
+            label_zh: None,
+            packages: vec![],
+            points: vec![DailyPoint {
+                date: d2,
+                value: 150,
+            }],
+        }),
+    });
+    let sec2 = repo.secondary.as_ref().unwrap();
+    assert_eq!(sec2.points.len(), 1);
+    assert_eq!(sec2.points[0].value, 150);
+    assert_eq!(sec2.label_en, None);
+    assert_eq!(sec2.label_zh, None);
+}
+
+#[test]
+fn model_secondary_label_clearing_and_package_list_change_merge() {
+    let d1 = NaiveDate::from_ymd(2026, 1, 1).unwrap();
+    let d2 = NaiveDate::from_ymd(2026, 2, 1).unwrap();
+    let d3 = NaiveDate::from_ymd(2026, 3, 1).unwrap();
+
+    // Registry labels can be explicitly cleared, and changing the package list replaces the series instead of locking historical peaks
+    let mut pkg_repo = RepoHistory {
+        repo: "acme/ws".into(),
+        updated_at: d2,
+        stars: vec![DailyPoint { date: d1, value: 5 }],
+        releases: vec![],
+        secondary: Some(SecondarySeries {
+            kind: SecondaryKind::Crates,
+            label_en: Some("OldLabel".into()),
+            label_zh: Some("旧标签".into()),
+            packages: vec!["pkg-a".into(), "pkg-b".into()],
+            points: vec![DailyPoint {
+                date: d1,
+                value: 5_000,
+            }],
+        }),
+    };
+    pkg_repo.merge_with(RepoHistory {
+        repo: "acme/ws".into(),
+        updated_at: d2,
+        stars: vec![],
+        releases: vec![],
+        secondary: Some(SecondarySeries {
+            kind: SecondaryKind::Crates,
+            label_en: None,
+            label_zh: None,
+            packages: vec!["pkg-a".into(), "pkg-b".into()],
+            points: vec![DailyPoint {
+                date: d2,
+                value: 5_200,
+            }],
+        }),
+    });
+    let same_pkgs = pkg_repo.secondary.as_ref().unwrap();
+    assert_eq!(same_pkgs.label_en, None);
+    assert_eq!(same_pkgs.label_zh, None);
+    assert_eq!(same_pkgs.points.len(), 2);
+
+    // Removing pkg-b changes the package list and must not retain the stale 5200 peak
+    pkg_repo.merge_with(RepoHistory {
+        repo: "acme/ws".into(),
+        updated_at: d3,
+        stars: vec![],
+        releases: vec![],
+        secondary: Some(SecondarySeries {
+            kind: SecondaryKind::Crates,
+            label_en: None,
+            label_zh: None,
+            packages: vec!["pkg-a".into()],
+            points: vec![DailyPoint {
+                date: d3,
+                value: 1_200,
+            }],
+        }),
+    });
+    let shrunk = pkg_repo.secondary.as_ref().unwrap();
+    assert_eq!(shrunk.packages, vec!["pkg-a".to_string()]);
+    assert_eq!(
+        shrunk.points,
+        vec![DailyPoint {
+            date: d3,
+            value: 1_200
+        }]
+    );
+}
+
+#[test]
+fn compact_toml_snapshot_roundtrip_none_locations_and_atomic_save() {
+    use fy_starchart::model::{CountryStat, HistorySnapshot, OrgHistory};
+
+    let dir = std::env::temp_dir().join(format!("fy_starchart_toml_snap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Compact TOML serialization and lossless round-trip for a repository snapshot
+    let repo_snap = HistorySnapshot::Repo(sample_repo_history(true));
+    let repo_toml_path = dir.join("history.toml");
+    repo_snap.save(&repo_toml_path).unwrap();
+    let repo_toml_text = std::fs::read_to_string(&repo_toml_path).unwrap();
+    assert!(repo_toml_text.starts_with("schema = \"repo\"\nschema_version = 1\n"));
+    assert!(repo_toml_text.contains("  { date = \"2025-07-01\", value = 12 },\n"));
+    assert!(
+        repo_toml_text
+            .contains("packages = [\"fy-refine\", \"fy-refine-core\", \"fy-refine-macro\"]")
+    );
+    let reloaded_repo = HistorySnapshot::load(&repo_toml_path).unwrap();
+    assert_eq!(reloaded_repo, repo_snap);
+    assert_eq!(
+        HistorySnapshot::from_toml_str(&repo_toml_text).unwrap(),
+        repo_snap
+    );
+
+    // 2. Lossless TOML round-trip for org snapshot with None and special-character user_locations (None <-> "")
+    let mut locs = BTreeMap::new();
+    locs.insert(
+        "alice".to_string(),
+        Some("Beijing, \"CN\"\nChina".to_string()),
+    );
+    locs.insert("bob".to_string(), None);
+    locs.insert(
+        "user.dot".to_string(),
+        Some("San Francisco, CA".to_string()),
+    );
+    let org_snap = HistorySnapshot::Org(OrgHistory {
+        org: "Fengyang-Conglomerate".into(),
+        updated_at: NaiveDate::from_ymd(2026, 12, 27).unwrap(),
+        repo_count: 3,
+        stars: vec![DailyPoint {
+            date: NaiveDate::from_ymd(2026, 12, 27).unwrap(),
+            value: 42,
+        }],
+        countries: vec![CountryStat::new(parse_country_code("CN").unwrap(), 10)],
+        user_locations: locs,
+    });
+    let org_toml_path = dir.join("org-history.toml");
+    org_snap.save(&org_toml_path).unwrap();
+    let org_toml_text = std::fs::read_to_string(&org_toml_path).unwrap();
+    assert!(org_toml_text.starts_with("schema = \"org\"\nschema_version = 1\n"));
+    assert!(org_toml_text.contains("bob = \"\""));
+    assert!(org_toml_text.contains("\"user.dot\" = \"San Francisco, CA\""));
+    let reloaded_org = HistorySnapshot::load(&org_toml_path).unwrap();
+    assert_eq!(reloaded_org, org_snap);
+
+    // 3. Compatibility with legacy JSON containing null user_locations and extensionless format auto-detection
+    let legacy_json_path = dir.join("legacy-no-ext");
+    std::fs::write(
+        &legacy_json_path,
+        concat!(
+            "\u{feff}",
+            r#"{"schema":"org","org":"acme","updated_at":"2026-12-27","repo_count":1,"stars":[{"date":"2026-12-27","value":5}],"countries":[],"user_locations":{"alice":"Tokyo","bob":null}}"#
+        ),
+    )
+    .unwrap();
+    let loaded_legacy = HistorySnapshot::load(&legacy_json_path).unwrap();
+    match loaded_legacy {
+        HistorySnapshot::Org(o) => {
+            assert_eq!(o.user_locations.get("alice"), Some(&Some("Tokyo".into())));
+            assert_eq!(o.user_locations.get("bob"), Some(&None));
+        }
+        _ => panic!("expected org snapshot"),
+    }
+
+    // 4. Extensionless TOML auto-detection, rejecting unsupported extensions on save, and zero leftover temp files after atomic save
+    let no_ext_toml = dir.join("snap-no-ext");
+    std::fs::write(&no_ext_toml, &org_toml_text).unwrap();
+    assert_eq!(HistorySnapshot::load(&no_ext_toml).unwrap(), org_snap);
+    assert!(org_snap.save(&dir.join("unsupported.yaml")).is_err());
+
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "leftover tmp files: {leftover_tmps:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn aggregate_cumulative_series_and_csv_line_numbers_handle_edge_cases() {
+    let d1 = NaiveDate::from_ymd(2026, 1, 1).unwrap();
+    let d2 = NaiveDate::from_ymd(2026, 1, 5).unwrap();
+    let d3 = NaiveDate::from_ymd(2026, 1, 10).unwrap();
+
+    // Unsorted and duplicate-date inputs are normalized and merged automatically
+    let unsorted_a = vec![
+        DailyPoint {
+            date: d3,
+            value: 30,
+        },
+        DailyPoint {
+            date: d1,
+            value: 10,
+        },
+        DailyPoint {
+            date: d1,
+            value: 15,
+        },
+    ];
+    let unsorted_b = vec![
+        DailyPoint {
+            date: d2,
+            value: 20,
+        },
+        DailyPoint { date: d2, value: 5 },
+    ];
+    let agg = aggregate_cumulative_series(&[unsorted_a, unsorted_b], d3);
+    assert_eq!(
+        agg,
+        vec![
+            DailyPoint {
+                date: d1,
+                value: 15
+            },
+            DailyPoint {
+                date: d2,
+                value: 35
+            },
+            DailyPoint {
+                date: d3,
+                value: 50
+            },
+        ]
+    );
+
+    // Leading blank lines preserve accurate 1-based CSV error line numbers
+    let dir = std::env::temp_dir().join(format!("fy_starchart_csv_ln_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("leading_blanks.csv");
+    std::fs::write(&csv, "\n\ndate,value\n2026-01-01,10\n2026-01-02,notanint\n").unwrap();
+    let err = load_custom_series(&csv, None, None).expect_err("bad csv row 5");
+    assert!(
+        err.to_string().contains(":5"),
+        "expected line 5 in error, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn escape_xml_strips_illegal_control_chars_and_truncate_to_width_preserves_short_text() {
+    use fy_starchart::layout::text::truncate_to_width;
+
+    assert_eq!(escape_xml("ok\x00\x07\x0b\x0c\x1f\x7f\t\nend"), "ok\t\nend");
+    assert_eq!(truncate_to_width("short", 12.0, 200.0), "short");
+    let clipped = truncate_to_width("very-long-repository-title-that-must-truncate", 13.5, 120.0);
+    assert!(clipped.ends_with('…'));
+    assert!(estimate_text_width(&clipped, 13.5) <= 125.0);
 }

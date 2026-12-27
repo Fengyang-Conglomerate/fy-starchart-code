@@ -205,25 +205,25 @@ dependencies = [
 
 [[package]]
 name = "fy-refine"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dcf2eadabe6afb8df8466f28c4450d9de1f2d05e6d6e44263fb51e07a2af187"
+checksum = "724d0e9c25774b83d5fcfdb20d7fa131defb9bd978bb921fb985e56a31c32b8a"
 dependencies = [
  "fy-refine-core",
 ]
 
 [[package]]
 name = "fy-refine-core"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd5ab65874e68558aa6453c0f6abd5b1d2bc3fb01b0d9f0fc08340681856ebf9"
+checksum = "a39478a8bfb1e2062f45777e958b3ab89b42f96349a0b97d16aecc1ebba827dd"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "fy-starchart"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "fy-refine",

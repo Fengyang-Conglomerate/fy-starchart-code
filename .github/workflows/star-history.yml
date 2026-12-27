@@ -28,15 +28,27 @@ jobs:
 
       - name: Checkout or initialize star-history branch
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_URL: https://github.com/${{ github.repository }}.git
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history >/dev/null 2>&1; then
-            git clone --depth 1 --branch star-history "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" star-history-work
-          else
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          # Strictly distinguish git ls-remote exit codes: 0 = branch exists, 2 = branch missing, others = network/auth failure (abort to avoid overwriting with an empty branch)
+          set +e
+          git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" ls-remote --exit-code --heads "$REPO_URL" star-history >/dev/null 2>&1
+          LS_RC=$?
+          set -e
+          if [[ "$LS_RC" -eq 0 ]]; then
+            git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth 1 --branch star-history "$REPO_URL" star-history-work
+          elif [[ "$LS_RC" -eq 2 ]]; then
             mkdir -p star-history-work
             git -C star-history-work init -b star-history
-            git -C star-history-work remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+            git -C star-history-work remote add origin "$REPO_URL"
+          else
+            echo "::error::Failed to query star-history branch (git ls-remote exit code: ${LS_RC})."
+            exit "$LS_RC"
           fi
 
       - name: Generate star history charts via fy-starchart
@@ -49,19 +61,22 @@ jobs:
           langs: en,zh-CN
           themes: dark,light
           header-style: badges
-          history-path: star-history-work/data/history.json
+          history-path: star-history-work/data/history.toml
           output-dir: star-history-work/charts
           file-prefix: star-chart
           token: ${{ github.token }}
 
       - name: Commit and push updated charts to star-history branch
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cd star-history-work
-          git add data/history.json charts/
+          git add data/history.toml charts/
           if git diff --cached --quiet; then
             echo "No changes to star history data or charts."
             exit 0
           fi
           git commit -m "chore(star-history): update star history charts"
-          git push origin HEAD:star-history
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" push origin HEAD:star-history

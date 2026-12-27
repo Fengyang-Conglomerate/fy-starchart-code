@@ -1,25 +1,34 @@
 //! Command-line interface (CLI) and end-to-end workflow orchestration: `repo` / `org` / `render` / `demo` / `init`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::config::{ColorOverrides, FileConfig, HeaderStyle, Lang, ReleaseSource, Theme};
+use crate::config::{
+    ColorOverrides, FileConfig, HeaderStyle, Lang, ReleaseDateStrategy, ReleaseSource, Theme,
+};
 use crate::date::NaiveDate;
 use crate::error::{Error, Result};
 use crate::fetch::HttpClient;
-use crate::fetch::crates_io::fetch_crates_downloads;
+use crate::fetch::crates_io::{fetch_crates_downloads, validate_and_dedup_crates};
 use crate::fetch::custom::load_custom_series;
-use crate::fetch::github::{fetch_org_history, fetch_repo_history_with_source};
-use crate::fetch::npm::fetch_npm_downloads;
-use crate::fetch::pypi::fetch_pypi_downloads;
+use crate::fetch::github::{fetch_org_history, fetch_repo_history_with_options};
+use crate::fetch::npm::{fetch_npm_downloads, validate_and_dedup_npm};
+use crate::fetch::pypi::{fetch_pypi_downloads, validate_and_dedup_pypi};
 use crate::model::{HistorySnapshot, RepoHistory, SecondaryKind, SecondarySeries};
-use crate::refined::parse_hex_color_for_field;
+use crate::refined::{
+    FilePrefix, parse_file_prefix, parse_hex_color_for_field, parse_org_name, parse_repo_id,
+};
 use crate::render::{RenderOptions, render_snapshot_batch};
 
 pub use crate::model::{sample_org_history, sample_repo_history};
 
-/// Top-level CLI arguments for `fy-starchart`.
+/// Default incremental snapshot path for single-repository mode (compact TOML format).
+pub const DEFAULT_REPO_HISTORY_PATH: &str = "data/history.toml";
+/// Default incremental snapshot path for organization board mode (compact TOML format).
+pub const DEFAULT_ORG_HISTORY_PATH: &str = "data/org-history.toml";
+
+/// Top-level `fy-starchart` CLI arguments.
 #[derive(Debug, Parser)]
 #[command(
     name = "fy-starchart",
@@ -32,14 +41,14 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Supported subcommands.
+/// Supported CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Fetch and render a single repository star history chart (with optional secondary axis).
     Repo(RepoArgs),
     /// Fetch and render an organization overview board (cumulative stars + offline world heatmap).
     Org(OrgArgs),
-    /// Render SVGs completely offline from an existing history JSON snapshot.
+    /// Render SVGs completely offline from an existing history TOML or JSON snapshot.
     Render(RenderArgs),
     /// Generate offline showcase SVGs (repo single/dual-axis, 80-release stress test, org board).
     Demo(DemoArgs),
@@ -47,7 +56,7 @@ pub enum Command {
     Init(InitArgs),
 }
 
-/// CLI header metric style argument enum.
+/// CLI header style argument enum.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum HeaderStyleArg {
     /// Native dual-segment pill badges.
@@ -65,7 +74,7 @@ impl From<HeaderStyleArg> for HeaderStyle {
     }
 }
 
-/// CLI release event source argument enum.
+/// CLI release source argument enum.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ReleaseSourceArg {
     /// Use published GitHub Releases only (default).
@@ -79,6 +88,24 @@ impl From<ReleaseSourceArg> for ReleaseSource {
         match v {
             ReleaseSourceArg::Releases => Self::Releases,
             ReleaseSourceArg::Tags => Self::Tags,
+        }
+    }
+}
+
+/// CLI release date strategy argument enum.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReleaseDateStrategyArg {
+    /// Use `min(published_at, created_at)` (default; aligns backfilled historical releases).
+    Earliest,
+    /// Prefer `published_at` (recommended for repositories using `release-drafter`).
+    Published,
+}
+
+impl From<ReleaseDateStrategyArg> for ReleaseDateStrategy {
+    fn from(v: ReleaseDateStrategyArg) -> Self {
+        match v {
+            ReleaseDateStrategyArg::Earliest => Self::Earliest,
+            ReleaseDateStrategyArg::Published => Self::Published,
         }
     }
 }
@@ -147,7 +174,7 @@ impl From<LangArg> for Lang {
     }
 }
 
-/// Shared rendering arguments.
+/// Shared rendering CLI arguments.
 #[derive(Debug, Args)]
 pub struct CommonRenderArgs {
     /// Optional TOML config file (e.g. `fy-starchart.toml`).
@@ -200,12 +227,15 @@ pub struct RepoArgs {
     /// GitHub API token (reads `GITHUB_TOKEN` env var automatically).
     #[arg(long, env = "GITHUB_TOKEN")]
     pub token: Option<String>,
-    /// Incremental history JSON snapshot path (default: `data/history.json`).
+    /// Incremental history snapshot path (default: `data/history.toml`, supports `.toml` and `.json`).
     #[arg(long)]
     pub history: Option<PathBuf>,
     /// Release event source (`releases` default, or opt-in `tags`).
     #[arg(long)]
     pub release_source: Option<ReleaseSourceArg>,
+    /// Release date strategy (`earliest` default, or `published` for `release-drafter` repos).
+    #[arg(long)]
+    pub release_date: Option<ReleaseDateStrategyArg>,
     /// Secondary axis provider (`none`, `crates`, `npm`, `pypi`, `custom`).
     #[arg(long)]
     pub secondary: Option<SecondaryKindArg>,
@@ -238,7 +268,7 @@ pub struct OrgArgs {
     /// GitHub API token (PAT/App token with org read access for stargazer locations).
     #[arg(long, env = "GITHUB_TOKEN")]
     pub token: Option<String>,
-    /// Incremental org history JSON snapshot path (default: `data/org-history.json`).
+    /// Incremental org history snapshot path (default: `data/org-history.toml`, supports `.toml` and `.json`).
     #[arg(long)]
     pub history: Option<PathBuf>,
     /// Comma-separated repository names to exclude from organization aggregation.
@@ -252,10 +282,10 @@ pub struct OrgArgs {
     pub render: CommonRenderArgs,
 }
 
-/// Arguments for the offline `render` subcommand.
+/// Arguments for the `render` offline subcommand.
 #[derive(Debug, Args)]
 pub struct RenderArgs {
-    /// Existing history JSON snapshot file (repo or org schema).
+    /// Existing history TOML or JSON snapshot file (repo or org schema).
     #[arg(short, long)]
     pub input: PathBuf,
     /// Shared rendering options.
@@ -263,10 +293,10 @@ pub struct RenderArgs {
     pub render: CommonRenderArgs,
 }
 
-/// Arguments for the offline `demo` subcommand.
+/// Arguments for the `demo` offline showcase subcommand.
 #[derive(Debug, Args)]
 pub struct DemoArgs {
-    /// Output directory for showcase SVGs and sample JSON snapshots.
+    /// Output directory for showcase SVGs and sample TOML snapshots.
     #[arg(short, long, default_value = "demo-output")]
     pub output_dir: PathBuf,
     /// Disable pure CSS `@keyframes` animations.
@@ -274,7 +304,7 @@ pub struct DemoArgs {
     pub no_animate: bool,
 }
 
-/// Arguments for the `init` configuration template subcommand.
+/// Arguments for the `init` config template subcommand.
 #[derive(Debug, Args)]
 pub struct InitArgs {
     /// Destination path for starter config file.
@@ -285,22 +315,22 @@ pub struct InitArgs {
     pub force: bool,
 }
 
-/// Executes a parsed CLI command.
+/// Executes a parsed CLI command using the default HTTP client.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if config parsing, network fetching, or SVG rendering fails.
+/// Returns [`Error`] if configuration parsing, remote fetching, or SVG output fails.
 pub fn run(cli: Cli) -> Result<()> {
     run_with_client(cli, &HttpClient::new(None))
 }
 
-/// Executes a parsed CLI command using a custom [`HttpClient`] (supporting custom API base URLs and backoff settings).
+/// Executes a parsed CLI command using a custom [`HttpClient`] (supporting custom API bases and backoff policies).
 ///
-/// If `user_agent` is explicitly specified via CLI arguments or config file, it overrides the client's `User-Agent` while preserving endpoints and retry backoff settings.
+/// If `user_agent` is explicitly supplied via CLI flags or config, it overrides the client's `User-Agent` while preserving custom endpoints and retry settings.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if config parsing, network fetching, or SVG rendering fails.
+/// Returns [`Error`] if configuration parsing, remote fetching, or SVG output fails.
 pub fn run_with_client(cli: Cli, base_client: &HttpClient) -> Result<()> {
     match cli.command {
         Command::Repo(args) => run_repo(&args, base_client),
@@ -313,10 +343,30 @@ pub fn run_with_client(cli: Cli, base_client: &HttpClient) -> Result<()> {
 
 struct ResolvedRender {
     output_dir: PathBuf,
-    file_prefix: String,
+    file_prefix: FilePrefix,
     langs: Vec<Lang>,
     themes: Vec<Theme>,
     options: RenderOptions,
+}
+
+enum PreparedSecondary {
+    None,
+    Crates {
+        packages: Vec<String>,
+        label_en: Option<String>,
+        label_zh: Option<String>,
+    },
+    Npm {
+        packages: Vec<String>,
+        label_en: Option<String>,
+        label_zh: Option<String>,
+    },
+    Pypi {
+        packages: Vec<String>,
+        label_en: Option<String>,
+        label_zh: Option<String>,
+    },
+    CustomLoaded(SecondarySeries),
 }
 
 fn load_optional_config(path: Option<&PathBuf>) -> Result<FileConfig> {
@@ -340,6 +390,30 @@ fn dedup_preserve_order<T: Eq + Copy>(items: Vec<T>) -> Vec<T> {
     out
 }
 
+/// Resolves the snapshot file path to read:
+/// returns `target` directly if it exists; if `target` is a missing `.toml` file with a sibling legacy `.json` file, reads that `.json` for lossless migration.
+fn resolve_existing_snapshot_path(target: &Path) -> Option<PathBuf> {
+    if target.exists() {
+        return Some(target.to_path_buf());
+    }
+    let is_toml = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if is_toml {
+        let legacy_json = target.with_extension("json");
+        if legacy_json.exists() {
+            eprintln!(
+                "Migrating legacy snapshot from {} to {}",
+                legacy_json.display(),
+                target.display()
+            );
+            return Some(legacy_json);
+        }
+    }
+    None
+}
+
 fn resolve_render_params(
     cfg: &FileConfig,
     common: &CommonRenderArgs,
@@ -350,11 +424,12 @@ fn resolve_render_params(
         .clone()
         .or_else(|| cfg.output_dir.clone())
         .unwrap_or_else(|| PathBuf::from("charts"));
-    let file_prefix = common
+    let raw_prefix = common
         .file_prefix
         .clone()
         .or_else(|| cfg.file_prefix.clone())
         .unwrap_or_else(|| default_prefix.to_string());
+    let file_prefix = parse_file_prefix(&raw_prefix)?;
 
     let raw_langs: Vec<Lang> = if !common.langs.is_empty() {
         common.langs.iter().copied().map(Lang::from).collect()
@@ -424,13 +499,8 @@ fn resolve_render_params(
     })
 }
 
-fn fetch_optional_secondary(
-    client: &HttpClient,
-    cfg: &FileConfig,
-    args: &RepoArgs,
-    fetched: &RepoHistory,
-    existing_repo: Option<&RepoHistory>,
-) -> Result<Option<SecondarySeries>> {
+/// Validates required secondary-axis arguments and package names before any network requests (pre-loads local custom files to fail fast).
+fn prepare_secondary_before_fetch(cfg: &FileConfig, args: &RepoArgs) -> Result<PreparedSecondary> {
     let sec_kind = args
         .secondary
         .map_or(cfg.secondary.kind, SecondaryKind::from);
@@ -453,69 +523,157 @@ fn fetch_optional_secondary(
         .or_else(|| cfg.secondary.label_zh.clone());
 
     match sec_kind {
-        SecondaryKind::None => Ok(None),
+        SecondaryKind::None => Ok(PreparedSecondary::None),
         SecondaryKind::Crates => {
-            fetch_crates_downloads(client, &packages, label_en, label_zh).map(Some)
+            let _ = validate_and_dedup_crates(&packages)?;
+            Ok(PreparedSecondary::Crates {
+                packages,
+                label_en,
+                label_zh,
+            })
         }
         SecondaryKind::Npm => {
-            let start = fetched
-                .stars
-                .first()
-                .map_or_else(NaiveDate::today_utc, |p| p.date);
-            fetch_npm_downloads(client, &packages, start, label_en, label_zh).map(Some)
+            let _ = validate_and_dedup_npm(&packages)?;
+            Ok(PreparedSecondary::Npm {
+                packages,
+                label_en,
+                label_zh,
+            })
         }
         SecondaryKind::Pypi => {
-            let existing_sec = existing_repo.and_then(|r| r.secondary.as_ref());
-            fetch_pypi_downloads(client, &packages, existing_sec, label_en, label_zh).map(Some)
+            let _ = validate_and_dedup_pypi(&packages)?;
+            Ok(PreparedSecondary::Pypi {
+                packages,
+                label_en,
+                label_zh,
+            })
         }
         SecondaryKind::Custom => {
             let file = custom_file.ok_or_else(|| {
                 Error::InvalidInput("missing --custom-file when secondary kind is 'custom'".into())
             })?;
-            load_custom_series(&file, label_en, label_zh).map(Some)
+            let series = load_custom_series(&file, label_en, label_zh)?;
+            Ok(PreparedSecondary::CustomLoaded(series))
         }
+    }
+}
+
+fn fetch_prepared_secondary(
+    client: &HttpClient,
+    prepared: PreparedSecondary,
+    fetched: &RepoHistory,
+    existing_repo: Option<&RepoHistory>,
+) -> Result<Option<SecondarySeries>> {
+    match prepared {
+        PreparedSecondary::None => Ok(None),
+        PreparedSecondary::Crates {
+            packages,
+            label_en,
+            label_zh,
+        } => fetch_crates_downloads(client, &packages, label_en, label_zh).map(Some),
+        PreparedSecondary::Npm {
+            packages,
+            label_en,
+            label_zh,
+        } => {
+            // Include earliest star and npm dates from the existing snapshot so early downloads are not clipped
+            let mut earliest = fetched
+                .stars
+                .first()
+                .map_or_else(NaiveDate::today_utc, |p| p.date);
+            if let Some(prev) = existing_repo {
+                if let Some(first_star) = prev.stars.first() {
+                    earliest = earliest.min(first_star.date);
+                }
+                if let Some(sec) = prev
+                    .secondary
+                    .as_ref()
+                    .filter(|s| s.kind == SecondaryKind::Npm)
+                    && let Some(first_sec) = sec.points.first()
+                {
+                    earliest = earliest.min(first_sec.date);
+                }
+            }
+            fetch_npm_downloads(client, &packages, earliest, label_en, label_zh).map(Some)
+        }
+        PreparedSecondary::Pypi {
+            packages,
+            label_en,
+            label_zh,
+        } => {
+            // Pass existing secondary series only when it is also PyPI to prevent cross-provider baseline contamination
+            let existing_pypi = existing_repo
+                .and_then(|r| r.secondary.as_ref())
+                .filter(|s| s.kind == SecondaryKind::Pypi);
+            fetch_pypi_downloads(client, &packages, existing_pypi, label_en, label_zh).map(Some)
+        }
+        PreparedSecondary::CustomLoaded(series) => Ok(Some(series)),
     }
 }
 
 fn run_repo(args: &RepoArgs, base_client: &HttpClient) -> Result<()> {
     let cfg = load_optional_config(args.render.config.as_ref())?;
-    let repo = args
+    let raw_repo = args
         .repo
         .clone()
         .or_else(|| cfg.repo.clone())
         .ok_or_else(|| Error::InvalidInput("missing required --repo owner/repo".into()))?;
+    let repo_id = parse_repo_id(&raw_repo)?;
     let history_path = args
         .history
         .clone()
         .or_else(|| cfg.history.clone())
-        .unwrap_or_else(|| PathBuf::from("data/history.json"));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_REPO_HISTORY_PATH));
 
     let resolved = resolve_render_params(&cfg, &args.render, "star-chart")?;
     let ua = args.user_agent.as_deref().or(cfg.user_agent.as_deref());
     let client = base_client.clone().with_user_agent(ua);
 
-    // Load any existing history snapshot first to incrementally preserve earlier archived points
-    let existing_repo = if history_path.exists() {
-        match HistorySnapshot::load(&history_path)? {
-            HistorySnapshot::Repo(r) => Some(r),
+    // Fail-fast: validate existing snapshot schema/identity, secondary inputs, and custom files before network requests
+    let existing_repo = if let Some(read_path) = resolve_existing_snapshot_path(&history_path) {
+        match HistorySnapshot::load(&read_path)? {
+            HistorySnapshot::Repo(r) => {
+                if !r.repo.is_empty() && !r.repo.eq_ignore_ascii_case(repo_id.as_inner()) {
+                    return Err(Error::InvalidInput(format!(
+                        "snapshot {} belongs to '{}', cannot merge data from '{}'",
+                        read_path.display(),
+                        r.repo,
+                        repo_id.as_inner()
+                    )));
+                }
+                Some(r)
+            }
             HistorySnapshot::Org(_) => {
                 return Err(Error::InvalidInput(format!(
                     "snapshot {} has 'org' schema, expected 'repo'",
-                    history_path.display()
+                    read_path.display()
                 )));
             }
         }
     } else {
         None
     };
+    let prepared_secondary = prepare_secondary_before_fetch(&cfg, args)?;
 
     let release_source = args
         .release_source
         .map_or(cfg.release_source, ReleaseSource::from);
-    let mut fetched =
-        fetch_repo_history_with_source(&client, &repo, args.token.as_deref(), release_source)?;
-    fetched.secondary =
-        fetch_optional_secondary(&client, &cfg, args, &fetched, existing_repo.as_ref())?;
+    let release_date = args
+        .release_date
+        .map_or(cfg.release_date, ReleaseDateStrategy::from);
+    let mut fetched = fetch_repo_history_with_options(
+        &client,
+        repo_id.as_inner(),
+        args.token.as_deref(),
+        release_source,
+        release_date,
+    )?;
+    fetched.secondary = fetch_prepared_secondary(
+        &client,
+        prepared_secondary,
+        &fetched,
+        existing_repo.as_ref(),
+    )?;
 
     let merged = match existing_repo {
         Some(mut prev) => {
@@ -530,7 +688,7 @@ fn run_repo(args: &RepoArgs, base_client: &HttpClient) -> Result<()> {
     let written = render_snapshot_batch(
         &snapshot,
         &resolved.output_dir,
-        &resolved.file_prefix,
+        resolved.file_prefix.as_inner(),
         &resolved.langs,
         &resolved.themes,
         &resolved.options,
@@ -547,16 +705,17 @@ fn run_repo(args: &RepoArgs, base_client: &HttpClient) -> Result<()> {
 
 fn run_org(args: &OrgArgs, base_client: &HttpClient) -> Result<()> {
     let cfg = load_optional_config(args.render.config.as_ref())?;
-    let org = args
+    let raw_org = args
         .org
         .clone()
         .or_else(|| cfg.org.clone())
         .ok_or_else(|| Error::InvalidInput("missing required --org <ORG>".into()))?;
+    let org_name = parse_org_name(&raw_org)?;
     let history_path = args
         .history
         .clone()
         .or_else(|| cfg.history.clone())
-        .unwrap_or_else(|| PathBuf::from("data/org-history.json"));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ORG_HISTORY_PATH));
 
     let resolved = resolve_render_params(&cfg, &args.render, "org-overview")?;
 
@@ -566,13 +725,24 @@ fn run_org(args: &OrgArgs, base_client: &HttpClient) -> Result<()> {
         args.exclude_repos.clone()
     };
 
-    let existing_org = if history_path.exists() {
-        match HistorySnapshot::load(&history_path)? {
-            HistorySnapshot::Org(o) => Some(o),
+    // Fail-fast: validate existing snapshot schema and organization identity before network requests
+    let existing_org = if let Some(read_path) = resolve_existing_snapshot_path(&history_path) {
+        match HistorySnapshot::load(&read_path)? {
+            HistorySnapshot::Org(o) => {
+                if !o.org.is_empty() && !o.org.eq_ignore_ascii_case(org_name.as_inner()) {
+                    return Err(Error::InvalidInput(format!(
+                        "snapshot {} belongs to organization '{}', cannot merge data from '{}'",
+                        read_path.display(),
+                        o.org,
+                        org_name.as_inner()
+                    )));
+                }
+                Some(o)
+            }
             HistorySnapshot::Repo(_) => {
                 return Err(Error::InvalidInput(format!(
                     "snapshot {} has 'repo' schema, expected 'org'",
-                    history_path.display()
+                    read_path.display()
                 )));
             }
         }
@@ -585,7 +755,7 @@ fn run_org(args: &OrgArgs, base_client: &HttpClient) -> Result<()> {
 
     let org_hist = fetch_org_history(
         &client,
-        &org,
+        org_name.as_inner(),
         args.token.as_deref(),
         &exclude,
         existing_org.as_ref(),
@@ -596,7 +766,7 @@ fn run_org(args: &OrgArgs, base_client: &HttpClient) -> Result<()> {
     let written = render_snapshot_batch(
         &snapshot,
         &resolved.output_dir,
-        &resolved.file_prefix,
+        resolved.file_prefix.as_inner(),
         &resolved.langs,
         &resolved.themes,
         &resolved.options,
@@ -623,11 +793,12 @@ fn run_render(args: &RenderArgs) -> Result<()> {
     let written = render_snapshot_batch(
         &snapshot,
         &resolved.output_dir,
-        &resolved.file_prefix,
+        resolved.file_prefix.as_inner(),
         &resolved.langs,
         &resolved.themes,
         &resolved.options,
     )?;
+
     eprintln!(
         "Rendered {} SVG file(s) offline from {} into {}",
         written.len(),
@@ -649,8 +820,8 @@ fn run_demo(args: &DemoArgs) -> Result<()> {
     let repo_single = HistorySnapshot::Repo(sample_repo_history(false));
     let org_board = HistorySnapshot::Org(sample_org_history());
 
-    repo_dual.save(&args.output_dir.join("sample-repo-history.json"))?;
-    org_board.save(&args.output_dir.join("sample-org-history.json"))?;
+    repo_dual.save(&args.output_dir.join("sample-repo-history.toml"))?;
+    org_board.save(&args.output_dir.join("sample-org-history.toml"))?;
 
     let mut total = 0_usize;
     total += render_snapshot_batch(
@@ -696,8 +867,8 @@ fn run_init(args: &InitArgs) -> Result<()> {
         )));
     }
     let template = r##"# fy-starchart configuration template
-repo = "Fengyang-Conglomerate/fy-refine-code"
-history = "data/history.json"
+repo = "owner/repo"
+history = "data/history.toml"
 output_dir = "charts"
 file_prefix = "star-chart"
 themes = ["dark", "light"]
@@ -705,10 +876,14 @@ langs = ["en", "zh-CN"]
 header_style = "badges"
 max_release_tags = 6
 release_source = "releases"
+# Release date strategy: earliest (default, aligns backfilled releases) or published (suited for release-drafter)
+release_date = "earliest"
 
 [secondary]
-kind = "crates"
-packages = ["fy-refine", "fy-refine-core", "fy-refine-macro"]
+kind = "none"
+# To enable a secondary axis, set kind to "crates" / "npm" / "pypi" / "custom" and fill in:
+# packages = ["my-crate"]
+# custom_file = "data/metrics.csv"
 
 # Optional primary/secondary accent color overrides:
 # [colors]

@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{ColorOverrides, HeaderStyle, Lang, Theme};
 use crate::error::{Error, Result};
 use crate::model::{HistorySnapshot, OrgHistory, RepoHistory};
+use crate::refined::parse_file_prefix;
 
 /// Common configuration options for SVG rendering.
 #[derive(Debug, Clone)]
@@ -71,7 +72,7 @@ pub struct RenderedFile {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] if creating the output directory or writing any SVG file fails.
+/// Returns [`Error`] if `file_prefix` is invalid (contains path separators, `..`, NUL, or is empty), or if creating the output directory or writing any SVG file fails.
 pub fn render_snapshot_batch(
     snapshot: &HistorySnapshot,
     output_dir: &Path,
@@ -80,6 +81,7 @@ pub fn render_snapshot_batch(
     themes: &[Theme],
     options: &RenderOptions,
 ) -> Result<Vec<RenderedFile>> {
+    let prefix = parse_file_prefix(file_prefix)?;
     std::fs::create_dir_all(output_dir).map_err(|e| Error::io(output_dir, e))?;
 
     let mut written = Vec::with_capacity(langs.len() * themes.len());
@@ -94,7 +96,8 @@ pub fn render_snapshot_batch(
                 }
             };
             let filename = format!(
-                "{file_prefix}.{}.{}.svg",
+                "{}.{}.{}.svg",
+                prefix.as_inner(),
                 lang.file_slug(),
                 theme.file_slug()
             );

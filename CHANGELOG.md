@@ -4,6 +4,42 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 All notable changes to `fy-starchart` will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-27
+
+### Breaking Changes
+
+- **Forward-Compatible Public Enums**: Marked `Error`, `SecondaryKind`, `HistorySnapshot`, `HeaderStyle`, `ReleaseSource`, `ReleaseDateStrategy`, `Theme`, `Lang`, `MapRegion`, and `HeatTier` as `#[non_exhaustive]` to allow non-breaking future variant additions.
+- **Unified `Error::Toml` Variant**: Refactored `Error::Toml` into `{ context, source: Box<dyn std::error::Error + Send + Sync> }` to cover both TOML deserialization and serialization errors across config and snapshot files.
+- **Stricter Repository ID Validation & Default TOML Snapshots**: `parse_repo_id` now strictly requires `owner/repo` without tolerating leading/trailing slashes; default incremental snapshot paths in the CLI and Composite Action switched to `data/history.toml` (`data/org-history.toml` for org mode), while preserving full `.json` support and automatic lossless migration from legacy `.json` files.
+- **Secondary Series Package Metadata & Explicit `npm` 404 Errors**: Added optional `packages: Vec<String>` to `SecondarySeries` to track normalized package lists; `fetch_npm_downloads` now returns `Err(Error::Http)` when every time chunk returns `404` instead of silently reporting `0`.
+
+### Added
+
+- **Finite `f64` SVG Coordinate Safety via `fy-refine 0.4` `RationalF64`**: Upgraded `fy-refine` to `0.4` and added `SvgCoord` (`fy_refine::subset::float::RationalF64`), `SvgPoint`, safe constructors, and zero-allocation formatters in `refined`, applied across path generation and SVG rendering boundaries to rule out `NaN`, `±inf`, and `-0.0` at the type level.
+- **Compact TOML 1.0 Snapshot Persistence & Atomic Writes**: Added a readable, diff-friendly TOML snapshot format with single-line inline-table series points and `schema_version = 1`; implemented custom serde encoding for `OrgHistory::user_locations` (storing `None` as `""` in TOML while deserializing both JSON `null` and TOML `""`); `HistorySnapshot::load` auto-detects TOML vs. JSON by extension or leading byte, `HistorySnapshot::save` writes atomically via a same-directory temp file + `rename`, and missing `.toml` targets automatically migrate from sibling `.json` snapshots.
+- **White-Box Path & Identifier Refinement Predicates**: Added `OrgName`, `PackageName` (supporting unscoped `crates.io`/`PyPI` names and scoped `npm` `@scope/pkg`), `UnscopedPackageName`, and `FilePrefix` (blocking `/`, `\`, `..`, NUL, control characters, and leading `.`), removing unnecessary clones on serde success paths.
+- **Configurable Release Date Strategy**: Added `ReleaseDateStrategy` (`--release-date earliest|published`, `release_date` in `fy-starchart.toml`, and `release-date` in `action.yml`), keeping `earliest` as default for backfilled releases while allowing `release-drafter` repos to opt into `published`.
+- **Billion (`B`) Formatting Tier & Harmonized Org Map Palettes**: Extended `fmt_num` with the `B` tier and accurate rounding-carry boundaries; primary color overrides now automatically derive harmonious four-tier world heatmap palettes and hotspot accents.
+
+### Fixed
+
+- **Fetching Resilience, Same-Origin Security & Incremental Merge Semantics**:
+  - `fetch_stargazers_fallback` returns `Err(Error::Http)` on HTTP `403` (including rate-limit exhaustion) instead of truncating and overwriting snapshots, clamps sample dates to `today`, and ensures `updated_at >= last_date`;
+  - `call_github` verifies pagination targets share the same origin (scheme + authority, rejecting userinfo spoofing) as `github_api_base` before sending authenticated tokens;
+  - `cli` and `fetch_pypi_downloads` verify both `existing.secondary.kind == SecondaryKind::Pypi` and matching package lists to prevent cross-source baseline contamination, while preserving existing baselines on empty increments;
+  - `RepoHistory::merge_with` replaces `SecondaryKind::Custom` series wholesale to preserve non-monotonic curves and edits idempotently, supports clearing custom labels, and replaces package series when the package list changes instead of locking stale high-water marks;
+  - `fetch_org_history` verifies existing snapshot org identity, merges `/stargazers` fallback and login collection into a single pass to avoid double rate-limit usage, and preserves existing country distributions when unauthenticated or incomplete;
+  - `fetch_star_history_weekly` increments its iteration counter unconditionally to prevent pagination loops; added page caps to `fetch_releases` and `fetch_org_public_repos`; deduplicated normalized equivalent package names across all three registry adapters; fixed `HttpClient::get_raw` backoff to start at `1x` and honor `Retry-After`; updated `parse_next_link` for RFC 8288 unquoted/case-insensitive `rel=next`; preserved leading blank lines in CSV parsing for accurate error line numbers.
+- **Axis Ticks, Release Curation, Date Bounds & Offline Geo Dictionary**:
+  - `LinearAxis::nice` skips the `2.5` step factor when `mag == 1.0` to prevent small integer tick rounding skew; fixed `fmt_num` carry boundaries (`999.5 -> 1k`, `999_950 -> 1M`);
+  - `filter_semver_tags` parses all tags and applies SemVer-stratified selection (keeping latest, earliest, and major/minor tags) before truncating; `select_releases` tracks a monotonic `max_stable` version so LTS backports do not trigger false major-version promotion;
+  - `NaiveDate` enforces year bounds `0..=9999` and uses saturating/clamped arithmetic in `from_unix_days`, `add_days`, and `days_since`;
+  - Added context-aware disambiguation between US two-letter state codes and colliding ISO2 country codes (fixing `"Chicago, IL"`, `"Denver, CO"`, `"Indianapolis, IN"`, `"Cupertino, CA"`), removed unreachable branches, fixed bare `"no"` matching Norway, and expanded US cities and world-map country coverage (`GL`, `RO`, `HU`, `GR`, `SK`, `HR`, `RS`, `PK`, `SA`, `PE`, etc.).
+- **SVG Layout Safety, CLI Fail-Fast & Engineering Workflows**:
+  - Normalized sorting and same-day deduplication at `render_repo`, `render_org`, and `aggregate_cumulative_series` entrypoints; `render_repo` truncates ultra-long repository names, deduplicates X-axis labels (switching same-month spans to `MM-DD`) and overlapping same-day ticks, and skips zero-length Bézier segments; `render_org` filters zero-count countries and displays `<1%` for sub-1% non-zero shares; `escape_xml` strips illegal XML 1.0 control characters; SVG `uid` hashes in the target name to prevent multi-chart ID collisions on the same page;
+  - CLI `repo` and `org` fail fast before network requests on snapshot identity mismatches, `--packages`, `--custom-file`, and `--file-prefix`; `init` template switched to generic `owner/repo` and `data/history.toml`;
+  - `action.yml` switched to cross-platform source hashing with OS/glibc ABI cache isolation and falls back to the current repo/org when a style-only `config` omits `repo`/`org` and `target` is empty; `star-history.yml` checks `git ls-remote` exit codes strictly, passes auth via `http.extraHeader`, and switches to `data/history.toml`; `ci.yml` adds `--no-default-features --features fetch` checks; `release.yml` syncs `--prerelease` when editing existing releases; removed invalid JSON comments from `README.md`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Breaking Changes

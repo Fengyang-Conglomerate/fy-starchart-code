@@ -1,4 +1,7 @@
-//! Single-repository SVG renderer: step area chart, milestone pills, header release track, optional aligned dual Y-axes, and native two-tone pill badges.
+//! Single-repository SVG renderer: step-area chart, milestone pills, top release track, optional aligned dual Y-axis, and native dual-segment pill badges.
+//!
+//! All floating-point coordinates emitted into SVG paths and primitives pass through [`crate::refined::SvgCoord`] (`RationalF64`) and [`SvgPoint`] finite-float guards,
+//! completely ruling out `NaN`, `±inf`, or `-0.0` in vector output.
 
 use std::fmt::Write as _;
 
@@ -9,14 +12,17 @@ use crate::layout::nice::{LinearAxis, fmt_num};
 use crate::layout::release::{ReleaseLayoutParams, ReleaseSelection, select_releases};
 use crate::layout::text::{
     MONO_FONT_STACK, PillBadgeMetrics, escape_xml, estimate_text_width, fits_single_row_header,
+    truncate_to_width,
 };
-use crate::model::{DailyPoint, ReleaseEvent, RepoHistory, SecondaryKind, SecondarySeries};
-use crate::refined::{NonEmptyPoints, first_point, last_point};
+use crate::model::{DailyPoint, ReleaseEvent, RepoHistory, SecondaryKind, normalize_daily_series};
+use crate::refined::{
+    NonEmptyPoints, SvgPoint, first_point, fmt_svg_coord, fmt_svg_coord_int, last_point, svg_coord,
+};
 use crate::render::RenderOptions;
 use crate::render::css::repo_animation_style;
 use crate::render::theme::{CopyText, Palette};
 
-/// Unified single-repository canvas width (aligned with the dual-panel organization overview).
+/// Unified canvas width for single-repository charts (matching the organization overview board).
 pub const REPO_CANVAS_W: f64 = 740.0;
 const PLOT_X0: f64 = 64.0;
 const PLOT_H: f64 = 176.0;
@@ -39,6 +45,55 @@ struct RepoHeaderLayout {
     rel_legend_text: String,
 }
 
+/// Computes a deterministic 8-hex-digit short hash (FNV-1a 32-bit) mixed into SVG `id`s to prevent `clipPath`/gradient collisions when multiple charts are embedded on the same page.
+#[must_use]
+pub(crate) fn short_target_hash(target: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in target.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// Computes deduplicated X-axis date labels `(left, center, right)`:
+/// - Single-day spans emit only the left `YYYY-MM` label;
+/// - Same-month spans switch to `MM-DD` to avoid duplicate left/right labels;
+/// - Multi-month spans `>= 45` days emit a midpoint `YYYY-MM` only when distinct from both endpoints (preventing duplicate labels across 45-59 day spans).
+#[must_use]
+pub(crate) fn compute_x_axis_labels(
+    min_date: NaiveDate,
+    max_date: NaiveDate,
+) -> (String, Option<String>, Option<String>) {
+    if min_date == max_date {
+        return (min_date.format_ym(), None, None);
+    }
+    let left_ym = min_date.format_ym();
+    let right_ym = max_date.format_ym();
+    if left_ym == right_ym {
+        return (min_date.format_md(), None, Some(max_date.format_md()));
+    }
+    let span_days = max_date.days_since(min_date);
+    let center = if span_days >= 45 {
+        let center_ym = min_date.add_days(span_days / 2).format_ym();
+        (center_ym != left_ym && center_ym != right_ym).then_some(center_ym)
+    } else {
+        None
+    };
+    (left_ym, center, Some(right_ym))
+}
+
+fn prepare_repo_stars(history: &RepoHistory) -> Vec<DailyPoint> {
+    if history.stars.is_empty() {
+        vec![DailyPoint {
+            date: history.updated_at,
+            value: 0,
+        }]
+    } else {
+        normalize_daily_series(&history.stars)
+    }
+}
+
 /// Renders a single-repository SVG string.
 #[must_use]
 pub fn render_repo_svg(
@@ -49,30 +104,35 @@ pub fn render_repo_svg(
 ) -> String {
     let pal = Palette::for_theme(theme, &options.colors);
     let copy = CopyText::for_lang(lang);
-    let uid = format!("{}-{}", theme.file_slug(), lang.file_slug());
+    let uid = format!(
+        "{}-{}-{}",
+        theme.file_slug(),
+        lang.file_slug(),
+        short_target_hash(&history.repo)
+    );
 
-    let stars: Vec<DailyPoint> = if history.stars.is_empty() {
-        vec![DailyPoint {
-            date: history.updated_at,
-            value: 0,
-        }]
-    } else {
-        history.stars.clone()
-    };
+    // Normalize input to strictly ascending unique dates to prevent degenerate interpolation on unsorted or duplicate dates
+    let stars = prepare_repo_stars(history);
     let Ok(stars_ref) = NonEmptyPoints::try_from_ref(&stars) else {
         return String::new();
     };
-    let secondary = history
+
+    let secondary_meta = history
         .secondary
         .as_ref()
         .filter(|s| s.kind != SecondaryKind::None && !s.points.is_empty());
-    let sec_ref = secondary.and_then(|s| NonEmptyPoints::try_from_ref(&s.points).ok());
+    let sec_normalized: Option<Vec<DailyPoint>> =
+        secondary_meta.map(|s| normalize_daily_series(&s.points));
+    let sec_ref = sec_normalized
+        .as_deref()
+        .and_then(|pts| NonEmptyPoints::try_from_ref(pts).ok());
 
     let star_latest = last_point(stars_ref).value;
     let star_peak = stars.iter().map(|p| p.value).max().unwrap_or(0);
-    let sec_latest = secondary.map_or(0, SecondarySeries::latest_value);
-    let sec_peak = secondary
-        .and_then(|s| s.points.iter().map(|p| p.value).max())
+    let sec_latest = sec_ref.map_or(0, |pts| last_point(pts).value);
+    let sec_peak = sec_normalized
+        .as_deref()
+        .and_then(|pts| pts.iter().map(|p| p.value).max())
         .unwrap_or(0);
     let rel_count = history.releases.len();
 
@@ -81,7 +141,7 @@ pub fn render_repo_svg(
         star_latest,
         sec_latest,
         rel_count,
-        secondary.map(|s| s.badge_label(lang.is_zh())),
+        secondary_meta.map(|s| s.badge_label(lang.is_zh())),
         copy,
         options.header_style,
     );
@@ -108,30 +168,32 @@ pub fn render_repo_svg(
         PLOT_H,
         &star_axis,
     );
-    let sec_pts = aligned_sec.as_deref().and_then(|pts| {
-        NonEmptyPoints::try_from_ref(pts).ok().map(|non_empty| {
+    let sec_pts = aligned_sec
+        .as_deref()
+        .and_then(|pts| NonEmptyPoints::try_from_ref(pts).ok())
+        .map(|non_empty| {
             map_series_to_points(
                 non_empty, min_date, max_date, PLOT_X0, plot_w, y0, PLOT_H, &sec_axis,
             )
-        })
-    });
+        });
 
-    let rel_sel = select_releases(
-        &history.releases,
-        &aligned_stars,
-        ReleaseLayoutParams {
-            min_date,
-            max_date,
-            x0: PLOT_X0,
-            plot_w,
-            max_tags: options.max_release_tags,
-            min_dx: 76.0,
-        },
-    );
-    let milestones = place_milestones(&star_pts, PLOT_X0, y0, plot_w, PLOT_H);
+    let rel_params = ReleaseLayoutParams {
+        min_date,
+        max_date,
+        x0: PLOT_X0,
+        plot_w,
+        max_tags: options.max_release_tags,
+        min_dx: 76.0,
+    };
+    let rel_sel = select_releases(&history.releases, &aligned_stars, rel_params);
+    let star_pts_raw: Vec<(f64, f64, u64)> = star_pts
+        .iter()
+        .map(|&(pt, v)| (pt.x_f64(), pt.y_f64(), v))
+        .collect();
+    let milestones = place_milestones(&star_pts_raw, PLOT_X0, y0, plot_w, PLOT_H);
 
     assemble_repo_svg(
-        &escape_xml(&history.repo),
+        &history.repo,
         &uid,
         &header,
         y0,
@@ -153,7 +215,7 @@ pub fn render_repo_svg(
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_repo_svg(
-    escaped_repo: &str,
+    repo_name: &str,
     uid: &str,
     header: &RepoHeaderLayout,
     y0: f64,
@@ -161,8 +223,8 @@ fn assemble_repo_svg(
     canvas_h: f64,
     star_axis: &LinearAxis,
     sec_axis: Option<&LinearAxis>,
-    star_pts: &[(f64, f64, u64)],
-    sec_pts: Option<&[(f64, f64, u64)]>,
+    star_pts: &[(SvgPoint, u64)],
+    sec_pts: Option<&[(SvgPoint, u64)]>,
     rel_sel: &ReleaseSelection,
     milestones: &[PlacedMilestone],
     date_bounds: (NaiveDate, NaiveDate),
@@ -172,22 +234,25 @@ fn assemble_repo_svg(
     pal: &Palette,
 ) -> String {
     let (star_step_d, star_path_len) = build_step_path(star_pts);
-    let dash_len = (star_path_len * 1.10).ceil().max(120.0);
-    let first_x = star_pts.first().map_or(PLOT_X0, |p| p.0);
+    let dash_len = svg_coord((star_path_len * 1.10).ceil().max(120.0));
+    let first_x = star_pts
+        .first()
+        .map_or_else(|| svg_coord(PLOT_X0), |p| p.0.x);
     let last_pt = star_pts
         .last()
         .copied()
-        .unwrap_or((PLOT_X0 + plot_w, y0 + PLOT_H, 0));
+        .unwrap_or((SvgPoint::new(PLOT_X0 + plot_w, y0 + PLOT_H), 0));
+    let plot_bottom = svg_coord(y0 + PLOT_H);
     let star_area_d = format!(
-        "{star_step_d} L {:.1} {:.1} L {:.1} {:.1} Z",
-        last_pt.0,
-        y0 + PLOT_H,
-        first_x,
-        y0 + PLOT_H
+        "{star_step_d} L {} {} L {} {} Z",
+        fmt_svg_coord(last_pt.0.x),
+        fmt_svg_coord(plot_bottom),
+        fmt_svg_coord(first_x),
+        fmt_svg_coord(plot_bottom)
     );
 
     let (extra_defs, header_svg) = render_repo_header(
-        escaped_repo,
+        repo_name,
         uid,
         sec_axis.is_some(),
         rel_count,
@@ -197,10 +262,11 @@ fn assemble_repo_svg(
         options.header_style,
     );
 
+    let escaped_aria_repo = escape_xml(repo_name);
     let mut svg = String::with_capacity(8192);
     let _ = write!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {REPO_CANVAS_W:.0} {canvas_h:.0}" width="{REPO_CANVAS_W:.0}" height="{canvas_h:.0}" font-family="{MONO_FONT_STACK}" role="img" aria-label="{escaped_repo} star history">"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {REPO_CANVAS_W:.0} {canvas_h:.0}" width="{REPO_CANVAS_W:.0}" height="{canvas_h:.0}" font-family="{MONO_FONT_STACK}" role="img" aria-label="{escaped_aria_repo} star history">"#
     );
     svg.push_str(repo_animation_style(options.no_animate));
     let _ = write!(
@@ -222,7 +288,7 @@ fn assemble_repo_svg(
         uid,
         &star_area_d,
         &star_step_d,
-        dash_len,
+        *dash_len.as_base(),
         sec_pts,
         y0,
         options.no_animate,
@@ -334,7 +400,7 @@ fn measure_repo_header(
 
 #[allow(clippy::too_many_arguments)]
 fn render_repo_header(
-    escaped_repo: &str,
+    repo_name: &str,
     uid: &str,
     has_second: bool,
     rel_count: usize,
@@ -370,10 +436,17 @@ fn render_repo_header(
                 24.0
             };
 
+            let display_repo = if header.single_row {
+                repo_name.to_string()
+            } else {
+                truncate_to_width(repo_name, 13.5, REPO_CANVAS_W - 48.0)
+            };
+
             let _ = write!(
                 header_svg,
-                r#"<text x="24" y="{title_y:.0}" fill="{}" font-size="13.5" font-weight="700">{escaped_repo}</text>"#,
-                pal.fg
+                r#"<text x="24" y="{title_y:.0}" fill="{}" font-size="13.5" font-weight="700">{}</text>"#,
+                pal.fg,
+                escape_xml(&display_repo)
             );
 
             let (d1, b1) = render_pill_badge(
@@ -430,7 +503,7 @@ fn render_repo_header(
         HeaderStyle::Legend => {
             render_repo_legend_header(
                 &mut header_svg,
-                escaped_repo,
+                repo_name,
                 has_second,
                 rel_count,
                 header,
@@ -444,7 +517,7 @@ fn render_repo_header(
 
 fn render_repo_legend_header(
     header_svg: &mut String,
-    escaped_repo: &str,
+    repo_name: &str,
     has_second: bool,
     rel_count: usize,
     header: &RepoHeaderLayout,
@@ -457,19 +530,22 @@ fn render_repo_legend_header(
         let mut cursor_x = REPO_CANVAS_W - 24.0;
         let _ = write!(
             header_svg,
-            r#"<text x="24" y="{y_row:.0}" fill="{}" font-size="13.5" font-weight="700">{escaped_repo}</text>"#,
-            pal.fg
+            r#"<text x="24" y="{y_row:.0}" fill="{}" font-size="13.5" font-weight="700">{}</text>"#,
+            pal.fg,
+            escape_xml(repo_name)
         );
 
         if rel_count > 0 {
-            let rel_x = cursor_x;
+            let rel_x = svg_coord(cursor_x);
             cursor_x -= header.rel_item_w + dot_gap;
-            let dot_x = cursor_x;
+            let dot_x = svg_coord(cursor_x);
             cursor_x -= dot_gap;
             let _ = write!(
                 header_svg,
-                r#"<text x="{dot_x:.1}" y="{y_row:.0}" text-anchor="middle" fill="{}" font-size="12">·</text><text x="{rel_x:.1}" y="{y_row:.0}" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
+                r#"<text x="{}" y="{y_row:.0}" text-anchor="middle" fill="{}" font-size="12">·</text><text x="{}" y="{y_row:.0}" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
+                fmt_svg_coord(dot_x),
                 pal.border,
+                fmt_svg_coord(rel_x),
                 pal.sub,
                 escape_xml(&header.rel_legend_text)
             );
@@ -479,12 +555,13 @@ fn render_repo_legend_header(
             let sec_start = cursor_x - header.sec_item_w;
             let _ = write!(
                 header_svg,
-                r#"<line x1="{sec_start:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{}" stroke-width="2.2" stroke-dasharray="4 3"/><text x="{:.1}" y="{y_row:.0}" fill="{}" font-size="12">{}</text>"#,
-                y_row - 4.0,
-                sec_start + 14.0,
-                y_row - 4.0,
+                r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}" stroke-width="2.2" stroke-dasharray="4 3"/><text x="{}" y="{y_row:.0}" fill="{}" font-size="12">{}</text>"#,
+                fmt_svg_coord(svg_coord(sec_start)),
+                fmt_svg_coord(svg_coord(y_row - 4.0)),
+                fmt_svg_coord(svg_coord(sec_start + 14.0)),
+                fmt_svg_coord(svg_coord(y_row - 4.0)),
                 pal.sec_primary,
-                sec_start + 20.0,
+                fmt_svg_coord(svg_coord(sec_start + 20.0)),
                 pal.sub,
                 escape_xml(&header.sec_legend_text)
             );
@@ -494,18 +571,27 @@ fn render_repo_legend_header(
         let star_start = cursor_x - header.star_item_w;
         let _ = write!(
             header_svg,
-            r#"<rect x="{star_start:.1}" y="{:.1}" width="12" height="3.5" rx="1.5" fill="{}"/><text x="{:.1}" y="{y_row:.0}" fill="{}" font-size="12">{}</text>"#,
-            y_row - 6.0,
+            r#"<rect x="{}" y="{}" width="12" height="3.5" rx="1.5" fill="{}"/><text x="{}" y="{y_row:.0}" fill="{}" font-size="12">{}</text>"#,
+            fmt_svg_coord(svg_coord(star_start)),
+            fmt_svg_coord(svg_coord(y_row - 6.0)),
             pal.star_primary,
-            star_start + 18.0,
+            fmt_svg_coord(svg_coord(star_start + 18.0)),
             pal.sub,
             escape_xml(&header.star_legend_text)
         );
     } else {
+        // Two-row legend mode keeps `N releases` on the right; truncate long repo names to remaining width to avoid collisions or overflow
+        let max_title_w = if rel_count > 0 {
+            (REPO_CANVAS_W - 48.0 - header.rel_item_w - 14.0).max(80.0)
+        } else {
+            REPO_CANVAS_W - 48.0
+        };
+        let display_repo = truncate_to_width(repo_name, 13.5, max_title_w);
         let _ = write!(
             header_svg,
-            r#"<text x="24" y="29" fill="{}" font-size="13.5" font-weight="700">{escaped_repo}</text>"#,
-            pal.fg
+            r#"<text x="24" y="29" fill="{}" font-size="13.5" font-weight="700">{}</text>"#,
+            pal.fg,
+            escape_xml(&display_repo)
         );
         if rel_count > 0 {
             let _ = write!(
@@ -527,10 +613,11 @@ fn render_repo_legend_header(
             let sec_x = 24.0 + header.star_item_w + item_gap;
             let _ = write!(
                 header_svg,
-                r#"<line x1="{sec_x:.1}" y1="45" x2="{:.1}" y2="45" stroke="{}" stroke-width="2.2" stroke-dasharray="4 3"/><text x="{:.1}" y="49" fill="{}" font-size="12">{}</text>"#,
-                sec_x + 14.0,
+                r#"<line x1="{}" y1="45" x2="{}" y2="45" stroke="{}" stroke-width="2.2" stroke-dasharray="4 3"/><text x="{}" y="49" fill="{}" font-size="12">{}</text>"#,
+                fmt_svg_coord(svg_coord(sec_x)),
+                fmt_svg_coord(svg_coord(sec_x + 14.0)),
                 pal.sec_primary,
-                sec_x + 20.0,
+                fmt_svg_coord(svg_coord(sec_x + 20.0)),
                 pal.sub,
                 escape_xml(&header.sec_legend_text)
             );
@@ -546,8 +633,13 @@ fn render_repo_grid(
     plot_w: f64,
     pal: &Palette,
 ) {
+    let x_end = svg_coord(PLOT_X0 + plot_w);
+    let x_left_lbl = svg_coord(PLOT_X0 - 10.0);
+    let x_right_lbl = svg_coord(PLOT_X0 + plot_w + 10.0);
+
     for (idx, &tick_val) in star_axis.ticks.iter().enumerate() {
-        let y = star_axis.map_y(tick_val, y0, PLOT_H);
+        let y = svg_coord(star_axis.map_y(tick_val, y0, PLOT_H));
+        let y_lbl = svg_coord(*y.as_base() + 4.0);
         let style_attr = if idx == 0 {
             r#"stroke-width="1.2""#
         } else {
@@ -555,15 +647,17 @@ fn render_repo_grid(
         };
         let _ = write!(
             svg,
-            r#"<line x1="{PLOT_X0:.0}" y1="{y:.1}" x2="{:.0}" y2="{y:.1}" stroke="{}" {style_attr}/>"#,
-            PLOT_X0 + plot_w,
+            r#"<line x1="{PLOT_X0:.0}" y1="{}" x2="{}" y2="{}" stroke="{}" {style_attr}/>"#,
+            fmt_svg_coord(y),
+            fmt_svg_coord_int(x_end),
+            fmt_svg_coord(y),
             pal.grid
         );
         let _ = write!(
             svg,
-            r#"<text x="{:.0}" y="{:.1}" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
-            PLOT_X0 - 10.0,
-            y + 4.0,
+            r#"<text x="{}" y="{}" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
+            fmt_svg_coord_int(x_left_lbl),
+            fmt_svg_coord(y_lbl),
             pal.sub,
             fmt_num(tick_val)
         );
@@ -572,9 +666,9 @@ fn render_repo_grid(
         {
             let _ = write!(
                 svg,
-                r#"<text x="{:.0}" y="{:.1}" text-anchor="start" fill="{}" font-size="12">{}</text>"#,
-                PLOT_X0 + plot_w + 10.0,
-                y + 4.0,
+                r#"<text x="{}" y="{}" text-anchor="start" fill="{}" font-size="12">{}</text>"#,
+                fmt_svg_coord_int(x_right_lbl),
+                fmt_svg_coord(y_lbl),
                 pal.sec_primary,
                 fmt_num(sec_tick)
             );
@@ -589,15 +683,32 @@ fn render_repo_releases(
     no_animate: bool,
     pal: &Palette,
 ) {
-    for &rx in &rel_sel.all_ticks {
+    let tick_y1 = svg_coord(y0 + PLOT_H);
+    let tick_y2 = svg_coord(y0 + PLOT_H + 3.0);
+    // Deduplicate overlapping bottom baseline micro-ticks from multiple same-day releases
+    let mut last_tick_x: Option<f64> = None;
+    for &raw_rx in &rel_sel.all_ticks {
+        let rx = svg_coord(raw_rx);
+        let rx_val = *rx.as_base();
+        if last_tick_x.is_some_and(|prev| (prev - rx_val).abs() < 0.05) {
+            continue;
+        }
+        last_tick_x = Some(rx_val);
         let _ = write!(
             svg,
-            r#"<line x1="{rx:.1}" y1="{:.1}" x2="{rx:.1}" y2="{:.1}" stroke="{}" stroke-opacity="0.32" stroke-width="1"/>"#,
-            y0 + PLOT_H,
-            y0 + PLOT_H + 3.0,
+            r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}" stroke-opacity="0.32" stroke-width="1"/>"#,
+            fmt_svg_coord(rx),
+            fmt_svg_coord(tick_y1),
+            fmt_svg_coord(rx),
+            fmt_svg_coord(tick_y2),
             pal.sec_primary
         );
     }
+
+    let line_y1 = svg_coord(y0 - 6.0);
+    let line_y2 = svg_coord(y0 + PLOT_H);
+    let pill_y = svg_coord(y0 - 26.0);
+    let text_y = svg_coord(y0 - 12.5);
 
     for (idx, rel) in rel_sel.chosen.iter().enumerate() {
         let delay = 0.35 + (idx as f64) * 0.10;
@@ -607,21 +718,25 @@ fn render_repo_releases(
         } else {
             format!(r#" style="--delay:{delay:.2}s""#)
         };
+        let anchor_x = svg_coord(rel.anchor_x);
+        let pill_x = svg_coord(rel.x - rel.width / 2.0);
+        let pill_w = svg_coord(rel.width);
+        let text_x = svg_coord(rel.x);
         let _ = write!(
             svg,
-            r#"<g{pop_cls}{pop_style}><line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{}" stroke-width="1" stroke-dasharray="2 3" opacity="0.38"/><rect x="{:.1}" y="{:.1}" width="{:.1}" height="19" rx="5" fill="{}" stroke="{}" stroke-width="0.9"/><text x="{:.1}" y="{:.1}" text-anchor="middle" fill="{}" font-size="12">{}</text></g>"#,
-            rel.anchor_x,
-            y0 - 6.0,
-            rel.anchor_x,
-            y0 + PLOT_H,
+            r#"<g{pop_cls}{pop_style}><line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}" stroke-width="1" stroke-dasharray="2 3" opacity="0.38"/><rect x="{}" y="{}" width="{}" height="19" rx="5" fill="{}" stroke="{}" stroke-width="0.9"/><text x="{}" y="{}" text-anchor="middle" fill="{}" font-size="12">{}</text></g>"#,
+            fmt_svg_coord(anchor_x),
+            fmt_svg_coord(line_y1),
+            fmt_svg_coord(anchor_x),
+            fmt_svg_coord(line_y2),
             pal.sec_primary,
-            rel.x - rel.width / 2.0,
-            y0 - 26.0,
-            rel.width,
+            fmt_svg_coord(pill_x),
+            fmt_svg_coord(pill_y),
+            fmt_svg_coord(pill_w),
             pal.sec_pill_bg,
             pal.sec_primary,
-            rel.x,
-            y0 - 12.5,
+            fmt_svg_coord(text_x),
+            fmt_svg_coord(text_y),
             pal.sec_primary,
             escape_xml(&rel.label)
         );
@@ -635,7 +750,7 @@ fn render_repo_series(
     star_area_d: &str,
     star_step_d: &str,
     dash_len: f64,
-    sec_pts: Option<&[(f64, f64, u64)]>,
+    sec_pts: Option<&[(SvgPoint, u64)]>,
     y0: f64,
     no_animate: bool,
     pal: &Palette,
@@ -648,7 +763,10 @@ fn render_repo_series(
     let draw_line_attr = if no_animate {
         String::new()
     } else {
-        format!(r#" class="fy-draw" style="--dash-len:{dash_len:.0};--delay:0.05s""#)
+        format!(
+            r#" class="fy-draw" style="--dash-len:{};--delay:0.05s""#,
+            fmt_svg_coord_int(svg_coord(dash_len))
+        )
     };
     let _ = write!(
         svg,
@@ -661,10 +779,9 @@ fn render_repo_series(
     );
 
     if let Some(pts) = sec_pts
-        && !pts.is_empty()
+        && let Some(&(sec_last, _)) = pts.last()
     {
         let smooth_d = build_smooth_path(pts, y0, y0 + PLOT_H);
-        let sec_last = pts[pts.len() - 1];
         let sec_fade = if no_animate {
             ""
         } else {
@@ -677,8 +794,11 @@ fn render_repo_series(
         };
         let _ = write!(
             svg,
-            r#"<path d="{smooth_d}" fill="none" stroke="{}" stroke-width="2" stroke-dasharray="6 4" stroke-linecap="round"{sec_fade}/><circle cx="{:.1}" cy="{:.1}" r="3.5" fill="{}"{sec_dot_fade}/>"#,
-            pal.sec_primary, sec_last.0, sec_last.1, pal.sec_primary
+            r#"<path d="{smooth_d}" fill="none" stroke="{}" stroke-width="2" stroke-dasharray="6 4" stroke-linecap="round"{sec_fade}/><circle cx="{}" cy="{}" r="3.5" fill="{}"{sec_dot_fade}/>"#,
+            pal.sec_primary,
+            fmt_svg_coord(sec_last.x),
+            fmt_svg_coord(sec_last.y),
+            pal.sec_primary
         );
     }
 }
@@ -686,14 +806,21 @@ fn render_repo_series(
 fn render_repo_milestones(
     svg: &mut String,
     milestones: &[PlacedMilestone],
-    last_pt: (f64, f64, u64),
+    last_pt: (SvgPoint, u64),
     no_animate: bool,
     pal: &Palette,
 ) {
     for (idx, m) in milestones.iter().enumerate() {
         let delay = 0.75 + (idx as f64) * 0.18;
-        let cx = m.bx + m.width / 2.0;
-        let line_y2 = if m.by > m.y { m.by } else { m.by + m.height };
+        let mx = svg_coord(m.x);
+        let my = svg_coord(m.y);
+        let bx = svg_coord(m.bx);
+        let by = svg_coord(m.by);
+        let mw = svg_coord(m.width);
+        let mh = svg_coord(m.height);
+        let cx = svg_coord(m.bx + m.width / 2.0);
+        let line_y2 = svg_coord(if m.by > m.y { m.by } else { m.by + m.height });
+        let text_y = svg_coord(m.by + 14.0);
         let pop_attr = if no_animate {
             String::new()
         } else {
@@ -701,21 +828,24 @@ fn render_repo_milestones(
         };
         let _ = write!(
             svg,
-            r#"<g{pop_attr}><line x1="{:.1}" y1="{:.1}" x2="{cx:.1}" y2="{line_y2:.1}" stroke="{}" stroke-width="1.1" stroke-dasharray="2 2" opacity="0.8"/><circle cx="{:.1}" cy="{:.1}" r="4.3" fill="{}" stroke="{}" stroke-width="2.2"/><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.0}" rx="10" fill="{}" stroke="{}" stroke-width="1"/><text x="{cx:.1}" y="{:.1}" text-anchor="middle" fill="{}" font-size="12" font-weight="600">{}</text></g>"#,
-            m.x,
-            m.y,
+            r#"<g{pop_attr}><line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}" stroke-width="1.1" stroke-dasharray="2 2" opacity="0.8"/><circle cx="{}" cy="{}" r="4.3" fill="{}" stroke="{}" stroke-width="2.2"/><rect x="{}" y="{}" width="{}" height="{}" rx="10" fill="{}" stroke="{}" stroke-width="1"/><text x="{}" y="{}" text-anchor="middle" fill="{}" font-size="12" font-weight="600">{}</text></g>"#,
+            fmt_svg_coord(mx),
+            fmt_svg_coord(my),
+            fmt_svg_coord(cx),
+            fmt_svg_coord(line_y2),
             pal.star_primary,
-            m.x,
-            m.y,
+            fmt_svg_coord(mx),
+            fmt_svg_coord(my),
             pal.bg,
             pal.star_primary,
-            m.bx,
-            m.by,
-            m.width,
-            m.height,
+            fmt_svg_coord(bx),
+            fmt_svg_coord(by),
+            fmt_svg_coord(mw),
+            fmt_svg_coord_int(mh),
             pal.star_pill_bg,
             pal.star_primary,
-            m.by + 14.0,
+            fmt_svg_coord(cx),
+            fmt_svg_coord(text_y),
             pal.star_primary,
             escape_xml(&m.label)
         );
@@ -724,14 +854,18 @@ fn render_repo_milestones(
     if !no_animate {
         let _ = write!(
             svg,
-            r#"<circle cx="{:.1}" cy="{:.1}" r="6" fill="{}" class="fy-pulse" style="--delay:1.4s"/>"#,
-            last_pt.0, last_pt.1, pal.star_primary
+            r#"<circle cx="{}" cy="{}" r="6" fill="{}" class="fy-pulse" style="--delay:1.4s"/>"#,
+            fmt_svg_coord(last_pt.0.x),
+            fmt_svg_coord(last_pt.0.y),
+            pal.star_primary
         );
     }
     let _ = write!(
         svg,
-        r#"<circle cx="{:.1}" cy="{:.1}" r="4" fill="{}"/>"#,
-        last_pt.0, last_pt.1, pal.star_primary
+        r#"<circle cx="{}" cy="{}" r="4" fill="{}"/>"#,
+        fmt_svg_coord(last_pt.0.x),
+        fmt_svg_coord(last_pt.0.y),
+        pal.star_primary
     );
 }
 
@@ -743,35 +877,35 @@ fn render_repo_x_axis(
     plot_w: f64,
     pal: &Palette,
 ) {
-    let center_date = min_date.add_days(max_date.days_since(min_date) / 2);
-    let y_date = y0 + PLOT_H + 26.0;
+    let (left_lbl, center_lbl, right_lbl) = compute_x_axis_labels(min_date, max_date);
+    let y_date = svg_coord(y0 + PLOT_H + 26.0);
     let _ = write!(
         svg,
-        r#"<text x="{PLOT_X0:.0}" y="{y_date:.0}" fill="{}" font-size="12">{}</text>"#,
-        pal.sub,
-        min_date.format_ym()
+        r#"<text x="{PLOT_X0:.0}" y="{}" fill="{}" font-size="12">{left_lbl}</text>"#,
+        fmt_svg_coord_int(y_date),
+        pal.sub
     );
-    if max_date.days_since(min_date) >= 45 {
+    if let Some(center) = center_lbl {
         let _ = write!(
             svg,
-            r#"<text x="{:.1}" y="{y_date:.0}" text-anchor="middle" fill="{}" font-size="12">{}</text>"#,
-            PLOT_X0 + plot_w / 2.0,
-            pal.sub,
-            center_date.format_ym()
+            r#"<text x="{}" y="{}" text-anchor="middle" fill="{}" font-size="12">{center}</text>"#,
+            fmt_svg_coord(svg_coord(PLOT_X0 + plot_w / 2.0)),
+            fmt_svg_coord_int(y_date),
+            pal.sub
         );
     }
-    if max_date != min_date {
+    if let Some(right) = right_lbl {
         let _ = write!(
             svg,
-            r#"<text x="{:.0}" y="{y_date:.0}" text-anchor="end" fill="{}" font-size="12">{}</text>"#,
-            PLOT_X0 + plot_w,
-            pal.sub,
-            max_date.format_ym()
+            r#"<text x="{}" y="{}" text-anchor="end" fill="{}" font-size="12">{right}</text>"#,
+            fmt_svg_coord_int(svg_coord(PLOT_X0 + plot_w)),
+            fmt_svg_coord_int(y_date),
+            pal.sub
         );
     }
 }
 
-/// Draws a native two-tone pill badge, returning `(clip_path_def, body_svg)`.
+/// Renders a native dual-segment pill badge, returning `(clipPath_def, body_svg)`.
 #[allow(clippy::too_many_arguments)]
 fn render_pill_badge(
     id: &str,
@@ -788,34 +922,48 @@ fn render_pill_badge(
     let metrics = PillBadgeMetrics::measure(label, value, icon_svg.is_some());
     let badge_h = PillBadgeMetrics::HEIGHT;
     let radius = PillBadgeMetrics::RADIUS;
-    let text_y = origin_y + 15.0;
-    let label_cx = metrics.label_center_x(origin_x);
-    let val_cx = metrics.value_center_x(origin_x);
+    let ox = svg_coord(origin_x);
+    let oy = svg_coord(origin_y);
+    let text_y = svg_coord(origin_y + 15.0);
+    let label_cx = svg_coord(metrics.label_center_x(origin_x));
+    let val_cx = svg_coord(metrics.value_center_x(origin_x));
+    let right_x = svg_coord(origin_x + metrics.left_w);
 
     let def = format!(
-        r#"<clipPath id="{id}"><rect x="{origin_x:.1}" y="{origin_y:.1}" width="{:.0}" height="{badge_h:.0}" rx="{radius:.0}"/></clipPath>"#,
+        r#"<clipPath id="{id}"><rect x="{}" y="{}" width="{:.0}" height="{badge_h:.0}" rx="{radius:.0}"/></clipPath>"#,
+        fmt_svg_coord(ox),
+        fmt_svg_coord(oy),
         metrics.total_w
     );
     let icon_part = icon_svg.map_or_else(String::new, |ic| {
         format!(
-            r#"<g transform="translate({:.1},{:.1})">{ic}</g>"#,
-            origin_x + 8.0,
-            origin_y + 5.0
+            r#"<g transform="translate({},{})">{ic}</g>"#,
+            fmt_svg_coord(svg_coord(origin_x + 8.0)),
+            fmt_svg_coord(svg_coord(origin_y + 5.0))
         )
     });
     let body = format!(
-        r##"<g clip-path="url(#{id})"><rect x="{origin_x:.1}" y="{origin_y:.1}" width="{:.0}" height="{badge_h:.0}" fill="{left_fill}"/><rect x="{:.1}" y="{origin_y:.1}" width="{:.0}" height="{badge_h:.0}" fill="{right_bg}"/>{icon_part}<text x="{label_cx:.1}" y="{text_y:.1}" text-anchor="middle" fill="{left_text_color}" font-size="12" font-weight="500">{}</text><text x="{val_cx:.1}" y="{text_y:.1}" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="700">{}</text></g><rect x="{origin_x:.1}" y="{origin_y:.1}" width="{:.0}" height="{badge_h:.0}" rx="{radius:.0}" fill="none" stroke="{border_col}" stroke-width="0.8"/>"##,
+        r##"<g clip-path="url(#{id})"><rect x="{}" y="{}" width="{:.0}" height="{badge_h:.0}" fill="{left_fill}"/><rect x="{}" y="{}" width="{:.0}" height="{badge_h:.0}" fill="{right_bg}"/>{icon_part}<text x="{}" y="{}" text-anchor="middle" fill="{left_text_color}" font-size="12" font-weight="500">{}</text><text x="{}" y="{}" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="700">{}</text></g><rect x="{}" y="{}" width="{:.0}" height="{badge_h:.0}" rx="{radius:.0}" fill="none" stroke="{border_col}" stroke-width="0.8"/>"##,
+        fmt_svg_coord(ox),
+        fmt_svg_coord(oy),
         metrics.left_w,
-        origin_x + metrics.left_w,
+        fmt_svg_coord(right_x),
+        fmt_svg_coord(oy),
         metrics.right_w,
+        fmt_svg_coord(label_cx),
+        fmt_svg_coord(text_y),
         escape_xml(label),
+        fmt_svg_coord(val_cx),
+        fmt_svg_coord(text_y),
         escape_xml(value),
+        fmt_svg_coord(ox),
+        fmt_svg_coord(oy),
         metrics.total_w
     );
     (def, body)
 }
 
-/// Computes the unified calendar date span covering the non-empty primary series, optional non-empty secondary series, and all release dates.
+/// Computes the unified calendar bounds across the normalized non-empty primary series, optional secondary series, and all release dates.
 pub(crate) fn compute_date_bounds(
     primary: &NonEmptyPoints,
     secondary: Option<&NonEmptyPoints>,
@@ -834,9 +982,9 @@ pub(crate) fn compute_date_bounds(
     (min_d, max_d)
 }
 
-/// Aligns a non-empty cumulative time series to the unified chart date span `[min_date, max_date]`:
-/// - Left edge: prepends `(min_date, 0)` if the first point is after `min_date` and zero-padding applies (always for primary stars; only when starting at `0` for secondary series).
-/// - Right edge: extends the latest cumulative value horizontally to `max_date` so dual-axis endpoints never leave trailing gaps.
+/// Aligns a non-empty cumulative time series to the unified `[min_date, max_date]` calendar range:
+/// - Left edge: prepends `(min_date, 0)` when the first sample starts after `min_date` and left-zero padding applies (always for stars; for secondary only if its first value is `0`);
+/// - Right edge: extends the final cumulative value flat to `max_date` to eliminate trailing gaps between axes.
 pub(crate) fn align_series_to_bounds(
     series: &NonEmptyPoints,
     min_date: NaiveDate,
@@ -864,7 +1012,7 @@ pub(crate) fn align_series_to_bounds(
     out
 }
 
-/// Maps non-empty daily sample points proportionally along the calendar timeline to pixel coordinates `(x, y, value)`.
+/// Maps non-empty daily samples proportionally by calendar date onto [`SvgPoint`] ([`fy_refine::subset::float::RationalF64`]) canvas pixel coordinates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn map_series_to_points(
     series: &NonEmptyPoints,
@@ -875,57 +1023,63 @@ pub(crate) fn map_series_to_points(
     y0: f64,
     plot_h: f64,
     axis: &LinearAxis,
-) -> Vec<(f64, f64, u64)> {
+) -> Vec<(SvgPoint, u64)> {
     let span = max_date.days_since(min_date);
     if span <= 0 {
         let v = last_point(series).value;
         let y = axis.map_y(v as f64, y0, plot_h);
-        return vec![(x0, y, v), (x0 + plot_w, y, v)];
+        return vec![
+            (SvgPoint::new(x0, y), v),
+            (SvgPoint::new(x0 + plot_w, y), v),
+        ];
     }
     let span_f = span as f64;
-    let mut pts: Vec<(f64, f64, u64)> = series
+    let mut pts: Vec<(SvgPoint, u64)> = series
         .as_inner()
         .iter()
         .map(|p| {
             let ratio = ((p.date.days_since(min_date) as f64) / span_f).clamp(0.0, 1.0);
             let x = x0 + ratio * plot_w;
             let y = axis.map_y(p.value as f64, y0, plot_h);
-            (x, y, p.value)
+            (SvgPoint::new(x, y), p.value)
         })
         .collect();
     if pts.len() == 1 {
-        let (_, y, v) = pts[0];
-        pts.push((x0 + plot_w, y, v));
+        let (pt, v) = pts[0];
+        if pt.x_f64() < x0 + plot_w - 1e-6 {
+            pts.push((SvgPoint::new(x0 + plot_w, pt.y_f64()), v));
+        }
     }
     pts
 }
 
-/// Builds step-line SVG `path` commands and returns the exact total path length for CSS `stroke-dashoffset`.
+/// Builds a step-line SVG `path` and returns its exact total path length for CSS `stroke-dashoffset`.
 #[must_use]
-pub(crate) fn build_step_path(pts: &[(f64, f64, u64)]) -> (String, f64) {
-    if pts.is_empty() {
+pub(crate) fn build_step_path(pts: &[(SvgPoint, u64)]) -> (String, f64) {
+    let Some(&(first, _)) = pts.first() else {
         return (String::new(), 0.0);
-    }
-    let mut d = format!("M {:.1} {:.1}", pts[0].0, pts[0].1);
+    };
+    let mut d = format!("M {} {}", fmt_svg_coord(first.x), fmt_svg_coord(first.y));
     let mut total_len = 0.0_f64;
     for win in pts.windows(2) {
-        let (x1, y1, _) = win[0];
-        let (x2, y2, _) = win[1];
-        total_len += (x2 - x1).abs() + (y2 - y1).abs();
-        let _ = write!(d, " H {x2:.1} V {y2:.1}");
+        let (p1, _) = win[0];
+        let (p2, _) = win[1];
+        total_len += (p2.x_f64() - p1.x_f64()).abs() + (p2.y_f64() - p1.y_f64()).abs();
+        let _ = write!(d, " H {} V {}", fmt_svg_coord(p2.x), fmt_svg_coord(p2.y));
     }
-    (d, total_len)
+    (d, *svg_coord(total_len).as_base())
 }
 
-/// Builds a monotone cubic Hermite Bezier path over a non-uniform timeline using Fritsch-Butland weighted harmonic mean tangents:
-/// satisfies the Fritsch-Carlson monotonicity condition (`|m_i| < 3 * |s|`) for any positive step sequence, preventing X backtracking and overshoots on monotonic segments or flat tails.
+/// Builds a non-uniform monotone cubic Hermite Bézier path (Fritsch-Butland weighted harmonic mean tangents):
+/// satisfies the Fritsch-Carlson monotonicity condition (`|m_i| < 3 * |s|`) for any positive step spacing, preventing X-axis backtracking and overshoot on flat tails,
+/// while validating all control and anchor points via [`SvgPoint`] so `NaN`/`inf`/`-0.0` are never emitted.
 #[must_use]
-fn build_smooth_path(pts: &[(f64, f64, u64)], y_min: f64, y_max: f64) -> String {
-    if pts.is_empty() {
+fn build_smooth_path(pts: &[(SvgPoint, u64)], y_min: f64, y_max: f64) -> String {
+    let Some(&(first, _)) = pts.first() else {
         return String::new();
-    }
+    };
     let n = pts.len();
-    let mut d = format!("M {:.1} {:.1}", pts[0].0, pts[0].1);
+    let mut d = format!("M {} {}", fmt_svg_coord(first.x), fmt_svg_coord(first.y));
     if n == 1 {
         return d;
     }
@@ -933,10 +1087,10 @@ fn build_smooth_path(pts: &[(f64, f64, u64)], y_min: f64, y_max: f64) -> String 
     let mut dx = vec![0.0_f64; n - 1];
     let mut sec = vec![0.0_f64; n - 1];
     for i in 0..(n - 1) {
-        let span = pts[i + 1].0 - pts[i].0;
+        let span = pts[i + 1].0.x_f64() - pts[i].0.x_f64();
         dx[i] = span;
-        sec[i] = if span.abs() > 1e-6 {
-            (pts[i + 1].1 - pts[i].1) / span
+        sec[i] = if span > 1e-6 {
+            (pts[i + 1].0.y_f64() - pts[i].0.y_f64()) / span
         } else {
             0.0
         };
@@ -948,27 +1102,44 @@ fn build_smooth_path(pts: &[(f64, f64, u64)], y_min: f64, y_max: f64) -> String 
     for i in 1..(n - 1) {
         let s_prev = sec[i - 1];
         let s_next = sec[i];
-        if s_prev * s_next <= 0.0 {
+        if s_prev * s_next <= 0.0 || dx[i - 1] <= 1e-6 || dx[i] <= 1e-6 {
             tangents[i] = 0.0;
         } else {
             let w1 = 2.0 * dx[i] + dx[i - 1];
             let w2 = dx[i] + 2.0 * dx[i - 1];
-            tangents[i] = (w1 + w2) / (w1 / s_prev + w2 / s_next);
+            let denom = w1 / s_prev + w2 / s_next;
+            tangents[i] = if denom.is_finite() && denom.abs() > 1e-12 {
+                (w1 + w2) / denom
+            } else {
+                0.0
+            };
         }
     }
 
     for i in 0..(n - 1) {
-        let p1 = pts[i];
-        let p2 = pts[i + 1];
+        if dx[i] <= 1e-6 {
+            continue;
+        }
+        let p1 = pts[i].0;
+        let p2 = pts[i + 1].0;
         let step = dx[i] / 3.0;
-        let c1x = p1.0 + step;
-        let c1y = (p1.1 + tangents[i] * step).clamp(y_min, y_max);
-        let c2x = p2.0 - step;
-        let c2y = (p2.1 - tangents[i + 1] * step).clamp(y_min, y_max);
+        let c1 = SvgPoint::new(
+            p1.x_f64() + step,
+            (p1.y_f64() + tangents[i] * step).clamp(y_min, y_max),
+        );
+        let c2 = SvgPoint::new(
+            p2.x_f64() - step,
+            (p2.y_f64() - tangents[i + 1] * step).clamp(y_min, y_max),
+        );
         let _ = write!(
             d,
-            " C {c1x:.1} {c1y:.1}, {c2x:.1} {c2y:.1}, {:.1} {:.1}",
-            p2.0, p2.1
+            " C {} {}, {} {}, {} {}",
+            fmt_svg_coord(c1.x),
+            fmt_svg_coord(c1.y),
+            fmt_svg_coord(c2.x),
+            fmt_svg_coord(c2.y),
+            fmt_svg_coord(p2.x),
+            fmt_svg_coord(p2.y)
         );
     }
     d
